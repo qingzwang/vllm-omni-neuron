@@ -1,0 +1,25 @@
+{
+ "source": "Hugging Face transformers Qwen3OmniMoeThinkerForConditionalGeneration, bf16 on CPU, greedy",
+ "text": [
+  {
+   "prompt": "Give me a short introduction to large language models.",
+   "greedy_text": "Large language models (LLMs) are advanced artificial intelligence systems trained on vast amounts of text data to understand and generate human-like language. Built on deep learning architectures",
+   "num_tokens": 32
+  },
+  {
+   "prompt": "What is the capital of France? Answer in one sentence.",
+   "greedy_text": "The capital of France is Paris.",
+   "num_tokens": 32
+  },
+  {
+   "prompt": "Write a Python function that returns the n-th Fibonacci number.",
+   "greedy_text": "Here's a Python function that returns the n-th Fibonacci number:\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Returns the n-th Fibonacci number.\n    \n   ",
+   "num_tokens": 32
+  }
+ ],
+ "audio": {
+  "wav": "capital_of_france.wav",
+  "question": "Transcribe the audio.",
+  "greedy_text": "The capital of France is Paris."
+ }
+}

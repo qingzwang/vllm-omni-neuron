@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-neuron-contrib-qwen3-omni"
+version = "0.1.0"
+description = "Qwen3-Omni-30B-A3B (speech/text in, text + streamed speech out) on vLLM-Omni Neuron (contrib model)"
+requires-python = ">=3.10"
+# vllm-omni-neuron (the plugin this extends) comes from the Neuron image; it is not
+# declared here, so installing this package never replaces the image's Neuron stack.
+dependencies = []
+
+[project.entry-points."vllm_omni.general_plugins"]
+qwen3_omni_neuron = "qwen3_omni_neuron:register"
+
+# vLLM loads these in every process, including the engine workers.
+[project.entry-points."vllm.general_plugins"]
+qwen3_omni_neuron = "qwen3_omni_neuron:register"
+
+[tool.setuptools]
+packages = ["qwen3_omni_neuron", "qwen3_omni_neuron.kernels"]
+package-dir = { qwen3_omni_neuron = "src", "qwen3_omni_neuron.kernels" = "src/kernels" }
