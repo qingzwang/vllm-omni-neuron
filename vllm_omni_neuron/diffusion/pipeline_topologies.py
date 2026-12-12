@@ -22,6 +22,7 @@ that chain reading ``current_omni_platform`` would re-enter that resolution.
 config-resolution path that follows.
 """
 
+from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
 from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageExecutionType,
@@ -100,6 +101,40 @@ FLUX3_ACTION_PIPELINE = PipelineConfig(
             final_output=True,
             final_output_type="action",
             model_arch="Flux3ActionPipeline",
+        ),
+    ),
+)
+
+# Topology for the Qwen3-Omni contrib model (``contrib/models/qwen3_omni``), selected by
+# ``pipeline: qwen3_omni_moe_neuron``. vllm-omni's ``qwen3_omni_moe`` runs thinker, talker
+# and code2wav as three stages in separate processes; a NeuronCore belongs to one process,
+# so on one chip the speech models run inside the thinker's workers as one stage. The stage
+# emits text tokens and audio chunks; the contrib package's frontend glue splits them.
+QWEN3_OMNI_NEURON_PIPELINE = PipelineConfig(
+    model_type="qwen3_omni_moe_neuron",
+    model_arch="Qwen3OmniMoeForConditionalGeneration",
+    endpoint_restrictions=(
+        EndpointRestriction(
+            OmniServingCapability.COMPLETIONS,
+            "Qwen3-Omni requires chat template structure for thinker-talker handoff. "
+            "Use /v1/chat/completions instead.",
+        ),
+    ),
+    stages=(
+        StagePipelineConfig(
+            stage_id=0,
+            model_stage="thinker_speech_neuron",
+            execution_type=StageExecutionType.LLM_AR,
+            input_sources=(),
+            final_output=True,
+            final_output_type="text",
+            owns_tokenizer=True,
+            requires_multimodal_data=True,
+            engine_output_type="text",
+            sampling_constraints={"detokenize": True},
+            scheduler_cls="qwen3_omni_neuron.serving.Qwen3OmniSpeechScheduler",
+            # The talker state is not in the token stream: a replay cannot rebuild it.
+            recompute_preemption="fail",
         ),
     ),
 )
