@@ -1,0 +1,49 @@
+# Qwen3-Omni-30B-A3B on one trn2.3xlarge (4 logical cores at LNC=2), TP4 / EP4.
+# Thinker, talker, code predictor and code2wav share the same 4 workers.
+#
+#   vllm serve /path/to/Qwen3-Omni-30B-A3B-Instruct --omni \
+#       --deploy-config examples/qwen3_omni/qwen3_omni_neuron.yaml --stage-init-timeout 7200 --init-timeout 7200 --port 8000
+#
+# First start compiles the thinker (~6 min) and the speech graphs (~4 min); later starts hit the cache.
+pipeline: qwen3_omni_moe_neuron
+trust_remote_code: true
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    tensor_parallel_size: 4
+    enable_expert_parallel: true
+    max_model_len: 4096
+    max_num_seqs: 4
+    max_num_batched_tokens: 2048
+    # The talker runs a few frames right after each thinker step on every rank.
+    async_scheduling: false
+    block_size: 32
+    # thinker KV pool: 4 x 4096 tokens (+ null block); the talker capture buffer mirrors it
+    num_gpu_blocks_override: 513
+    worker_cls: vllm_omni_neuron.models.qwen3_omni.serving.Qwen3OmniSpeechWorker
+    limit_mm_per_prompt: {image: 0, video: 0, audio: 1}
+    additional_config:
+      logical_nc_config: 2
+      neuron_config:
+        ep_degree: 4
+        num_batched_tokens_buckets: [128, 512, 2048]
+        num_seqs_buckets: [1, 4]
+        decode_context_length_buckets: [1024, 2048]
+      encoder_neuron_config:
+        encoder_attention_block_size: 128
+        num_encoder_input_buckets: [1, 4, 8, 16]  # 16 blocks: 4 concurrent clips, up to ~96 s total (see get_max_encoder_embed_budget)
+      qwen3_omni_speech:
+        enable: true
+        default_speaker: ethan
+        frames_per_step: 8
+        frames_per_step_busy: 2
+        # talker: <= 4 concurrent sessions, paged KV; context = talker prompt + <= 4096 frames
+        max_sessions: 4
+        talker_s_max: 4608
+        ctx_buckets: [1024, 4608]
+        pool_tokens: 18432
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1024

@@ -20,6 +20,7 @@ validation and performance benchmarking.
 | LTX-2.3 | 22B dev | Text to video and image to video, with audio | Trn2, Trn3 | Reference comparison | ✅ | In progress |
 | FLUX.3 | Action (DROID) | Robot actions | Trn2 | ✅ | ✅ | In progress |
 | LingBot-World-V2 | 14B causal-fast | Real-time camera-controlled image to video | Trn2, Trn3 | ✅ | ✅ | In progress |
+| Qwen3-Omni | 30B-A3B-Instruct | Speech / text to text and streamed speech | Trn2 | Reference comparison | ✅ | In progress |
 
 - **Correctness** — Accuracy validation passing (VBench and reference comparison)
 - **Perf Test** — Performance benchmark tests tracked across releases
@@ -28,6 +29,9 @@ validation and performance benchmarking.
   VBench validation is pending
 - **FLUX.3 Action** — Correctness is the comparison of its actions with CPU FP32 and BF16
   references; VBench does not apply to a robot policy
+- **Qwen3-Omni** — Correctness is greedy-token agreement with the Hugging Face reference
+  (text) and self-transcription of the generated speech; see
+  [examples/qwen3_omni](examples/qwen3_omni/)
 
 See the [model cards](docs/models/) for recommended configurations, accuracy
 results, and known limitations.

@@ -54,6 +54,11 @@ class NeuronOmniPlatform(OmniPlatform, NeuronPlatform):
         return "vllm_omni/model_executor/stage_configs"
 
     @classmethod
+    def get_omni_ar_worker_cls(cls) -> str:
+        # Plain vllm_neuron worker; pipelines needing more set ``worker_cls`` in their deploy yaml.
+        return "vllm_neuron.vllm.worker.neuron_worker.NeuronWorker"
+
+    @classmethod
     def get_diffusion_worker_cls(cls) -> str:
         return "vllm_omni_neuron.diffusion.worker.diffusion_worker.NeuronDiffusionWorker"
 

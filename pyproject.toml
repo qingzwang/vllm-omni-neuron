@@ -24,6 +24,9 @@ neuron = "vllm_omni_neuron:neuron_omni_platform_plugin"
 [project.entry-points."vllm_omni.general_plugins"]
 neuron = "vllm_omni_neuron:register_neuron_pipelines"
 
+[project.entry-points."vllm.general_plugins"]
+neuron_omni_ar_models = "vllm_omni_neuron:register_neuron_ar_models"
+
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements/core.txt"]}
 optional-dependencies = {test = {file = ["requirements/test.txt"]}}

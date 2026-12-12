@@ -77,6 +77,9 @@ def register_pipeline_topologies() -> None:
         register_pipeline(FLUX1_PIPELINE)
         register_pipeline(MINIMAX_H3_PIPELINE)
         register_pipeline(FLUX3_ACTION_PIPELINE)
+        from vllm_omni_neuron.models.qwen3_omni.pipeline import QWEN3_OMNI_NEURON_PIPELINE
+
+        register_pipeline(QWEN3_OMNI_NEURON_PIPELINE)
         _topologies_registered = True
     finally:
         _topologies_registering = False
@@ -131,11 +134,26 @@ def _register_topologies_after_registry_import() -> None:
         sys.meta_path.insert(0, _RegisterTopologiesAfterRegistryImport())
 
 
+def register_neuron_ar_models() -> None:
+    """Register the plugin's autoregressive models with the vLLM Neuron runner.
+
+    Entry point for ``vllm.general_plugins`` too, so a plain vLLM engine (no
+    vLLM-Omni) also serves them; vLLM loads general plugins in every process.
+    """
+    from vllm_omni_neuron.models import register_neuron_models
+
+    register_neuron_models()
+
+
 def register_neuron_pipelines() -> None:
     """vllm_omni.general_plugins entry point — registers Neuron pipelines early,
     before platform resolution, avoiding circular imports."""
     register_pipeline_topologies()
     _register_pipelines()
+    register_neuron_ar_models()
+    from vllm_omni_neuron.models.qwen3_omni.frontend import install_when_imported
+
+    install_when_imported()
     from vllm_omni_neuron.diffusion.models.flux3_action import register_config_resolution
 
     register_config_resolution()
@@ -158,6 +176,12 @@ def neuron_omni_platform_plugin() -> str | None:
     # Activation runs during ``import vllm_omni`` (patch -> mrope), before vllm-omni's
     # executor module loads and before any worker creates a process group.
     env_profiles.apply(env_profiles.PLATFORM_DEFAULTS)
+    try:
+        from vllm_omni_neuron.models.qwen3_omni.frontend import install_when_imported
+
+        install_when_imported()
+    except Exception:  # noqa: BLE001 - optional frontend glue must not cost us the platform
+        logger.warning("Could not arm the Qwen3-Omni frontend patch", exc_info=True)
     # Earliest hook that runs in the process that resolves stage configs. A
     # failure here must not cost us the platform itself (the caller treats any
     # exception as "plugin not applicable"), so it only degrades to the
