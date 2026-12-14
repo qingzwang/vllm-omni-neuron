@@ -5,7 +5,7 @@
 #
 #   python -m qwen3_omni_neuron.speech_remote --model /path/to/Qwen3-Omni-30B-A3B-Instruct \
 #       --devices 4,5,6,7 --port 29655 --deploy-config contrib/models/qwen3_omni/configs/qwen3_omni_neuron_split.yaml
-#   NEURON_VISIBLE_DEVICES=0-3 QWEN3_OMNI_MOE_SLOTS_T8=24 vllm serve /path/to/Qwen3-Omni-30B-A3B-Instruct --omni \
+#   NEURON_VISIBLE_DEVICES=0-3 vllm serve /path/to/Qwen3-Omni-30B-A3B-Instruct --omni \
 #       --deploy-config contrib/models/qwen3_omni/configs/qwen3_omni_neuron_split.yaml \
 #       --stage-init-timeout 7200 --init-timeout 7200 --port 8000
 #
@@ -20,12 +20,12 @@ stages:
     tensor_parallel_size: 4
     enable_expert_parallel: true
     max_model_len: 4096
-    max_num_seqs: 8
+    max_num_seqs: 16
     max_num_batched_tokens: 2048
     async_scheduling: false
     block_size: 32
-    # thinker KV pool: 8 x 4096 tokens (+ null block)
-    num_gpu_blocks_override: 1025
+    # thinker KV pool: 16 x 4096 tokens (+ null block)
+    num_gpu_blocks_override: 2049
     worker_cls: qwen3_omni_neuron.serving.Qwen3OmniSpeechWorker
     limit_mm_per_prompt: {image: 0, video: 0, audio: 1}
     additional_config:
@@ -33,7 +33,7 @@ stages:
       neuron_config:
         ep_degree: 4
         num_batched_tokens_buckets: [128, 512, 2048]
-        num_seqs_buckets: [1, 4, 8]
+        num_seqs_buckets: [1, 4, 8, 16]
         decode_context_length_buckets: [1024, 2048]
       encoder_neuron_config:
         encoder_attention_block_size: 128
@@ -44,12 +44,12 @@ stages:
         default_speaker: ethan
         frames_per_step: 8
         frames_per_step_busy: 2
-        # talker: <= 8 concurrent sessions, paged KV; context = talker prompt + <= 4096 frames
-        max_sessions: 8
-        batch_buckets: [1, 4, 8]
+        # talker: <= 16 concurrent sessions, paged KV; context = talker prompt + <= 4096 frames
+        max_sessions: 16
+        batch_buckets: [1, 4, 8, 16]
         talker_s_max: 4608
         ctx_buckets: [1024, 4608]
-        pool_tokens: 36864
+        pool_tokens: 73728
     default_sampling_params:
       temperature: 0.0
       max_tokens: 1024

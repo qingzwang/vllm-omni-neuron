@@ -67,6 +67,9 @@ logger = logging.getLogger(__name__)
 #   QWEN3_OMNI_MK_MOE=3         MoE v3 (activation-stationary, column-tiled); 2 = v2
 #   QWEN3_OMNI_MK_SBUF=1        SBUF-resident residual stream (v3 only), all-gather reductions
 #   QWEN3_OMNI_MK_PREFETCH=1    prefetch the next layer's attention weights (SBUF flow)
+# Prefill MoE (FP8): QWEN3_OMNI_MOE_CTE_IMPL=w8m (default; kernels/moe_prefill.py, slot mapping
+# built in-kernel) | w8 (same kernel, nkilib build_blockwise_mapping) | shard_on_i_hybrid |
+# shard_on_i (nkilib). QWEN3_OMNI_MOE_W8_STATIC: unrolled blocks (default 16 at T <= 128, else 32).
 _MK_MOE = int(os.environ.get("QWEN3_OMNI_MK_MOE", "3"))
 _MK_SBUF = int(os.environ.get("QWEN3_OMNI_MK_SBUF", "1" if _MK_MOE == 3 else "0"))
 _MK_PREFETCH = int(os.environ.get("QWEN3_OMNI_MK_PREFETCH", "1"))
@@ -256,6 +259,109 @@ class Qwen3OmniMoeBlock(nn.Module):
         self.register_buffer("down_scale", s_dn.contiguous().to(dev), persistent=False)
         self.fp8 = True
 
+    def _prefill_moe_w8m(self, hidden_states, expert_affinities, padding_mask):
+        """FP8 prefill MoE with the slot mapping built in-kernel (moe_prefill_w8m): only the
+        per-expert counts and the [N, 2] block table are computed here."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        from .kernels.moe_prefill import moe_prefill_w8m
+        from .kernels.thinker_decode_megakernel import KERNEL_SRC_TAG
+
+        B, EL = 128, self.num_local_experts
+        T, H = hidden_states.shape
+        dev = hidden_states.device
+        a = expert_affinities.to(torch.float32)
+        if padding_mask is not None:
+            a = a * padding_mask.reshape(T, 1).to(torch.float32)
+        a_t = a.t().contiguous()  # [EL, T]
+        cnt = (a_t != 0).to(torch.float32).sum(dim=1)  # [EL] exact in f32 (<= T)
+        nb = torch.floor((cnt + (B - 1)) / B)
+        tri = torch.tril(torch.ones(EL, EL, device=dev, dtype=torch.float32))
+        cum = (tri @ nb.reshape(EL, 1)).reshape(EL)  # inclusive cumsum of blocks per expert
+        excl = cum - nb
+        # worst-case block count (each expert's last block partial), even
+        N = min(-(-T * min(self.top_k, EL) // B) + EL, T * min(self.top_k, EL))
+        N += N % 2
+        b = torch.arange(N, device=dev, dtype=torch.float32)
+        e_b = (cum.reshape(1, EL) <= b.reshape(N, 1)).to(torch.float32).sum(dim=1)  # [N] expert, EL = empty
+        onehot = (e_b.reshape(N, 1) == torch.arange(EL, device=dev, dtype=torch.float32).reshape(1, EL))
+        j_b = b - (onehot.to(torch.float32) * excl.reshape(1, EL)).sum(dim=1)
+        off = torch.where(e_b < EL, e_b * (T // B) + j_b, torch.full_like(e_b, EL * (T // B)))  # list row
+        tab = torch.stack([e_b, off], dim=1).to(torch.int32)
+        n_real = cum[EL - 1 : EL].to(torch.int32)
+        S = int(os.environ.get("QWEN3_OMNI_MOE_W8_STATIC", "16" if T <= 128 else "32"))
+        S = min(S - S % 2, N)
+        # both cores MUST run the same number of tail iterations (else the collectives hang)
+        nt = ((n_real - S + 1) // 2).clamp(min=0)
+        tail = torch.cat([nt, nt]).reshape(1, 2).to(torch.int32)
+        out = wrap_nki(moe_prefill_w8m)[get_logical_nc_config()](
+            hidden=hidden_states.to(torch.bfloat16).contiguous(),
+            aff_t=a_t,
+            gate_up=self.gate_up_proj_weight,
+            down=self.down_proj_weight,
+            gu_scale=self.gate_up_scale,
+            d_scale=self.down_scale,
+            blk_tab=tab,
+            tail_cnt=tail,
+            static_blocks=S,
+            src_tag=KERNEL_SRC_TAG,
+        )
+        return out[:T].to(hidden_states.dtype)
+
+    def _prefill_moe_w8(self, hidden_states, aff_masked, token_position_to_id, block_to_expert, conditions):
+        """Local experts of the prefill on kernels/moe_prefill (FP8 weights fed to the PE,
+        128-token blocks split across the two cores): ~3x faster than shard_on_i_hybrid."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+        from .kernels.moe_prefill import moe_prefill_w8
+        from .kernels.thinker_decode_megakernel import KERNEL_SRC_TAG
+
+        B, EL = 128, self.num_local_experts
+        T, H = hidden_states.shape
+        tok = token_position_to_id.reshape(-1).to(torch.int32)
+        cond = conditions.reshape(-1).to(torch.int32)
+        b2e = block_to_expert.reshape(-1).to(torch.int32)
+        N = tok.shape[0] // B
+        if N % 2:  # blocks are processed in pairs (core 0 | core 1)
+            tok = torch.nn.functional.pad(tok, (0, B), value=-1)
+            cond = torch.nn.functional.pad(cond, (0, 1), value=0)
+            b2e = torch.nn.functional.pad(b2e, (0, 1), value=0)
+            N += 1
+        # empty blocks get the out-of-range expert EL: their weight loads are skipped
+        b2e = torch.where(cond > 0, b2e, torch.full_like(b2e, EL))
+        slot_e = b2e.reshape(N, 1).expand(N, B).reshape(-1)
+        real = tok >= 0
+        idx = tok.clamp(min=0) * EL + slot_e.clamp(max=EL - 1)
+        aff = aff_masked.reshape(-1)[idx.to(torch.int64)].to(torch.float32)
+        aff = torch.where(real, aff, torch.zeros_like(aff))
+        # unrolled blocks: an empty one costs its compute (~19 us), a tail block ~8 us extra.
+        # Long prompts hit all 32 local experts; 1.4k tokens: S=32 132 ms vs S=16 144 ms,
+        # 100 tokens (128 bucket): S=16 48 ms vs S=32 57 ms
+        S = int(os.environ.get("QWEN3_OMNI_MOE_W8_STATIC", "16" if T <= 128 else "32"))
+        S = min(S - S % 2, N)
+        n_real = cond.sum().reshape(1)
+        # the same trip count on both cores (a fori_loop with different counts on the two cores
+        # of an LNC=2 kernel hangs); core 1's extra block, if any, is an empty one
+        nt = ((n_real - S + 1) // 2).clamp(min=0)
+        tail = torch.cat([nt, nt]).reshape(1, 2)
+        out = wrap_nki(moe_prefill_w8)[get_logical_nc_config()](
+            hidden=hidden_states.to(torch.bfloat16).contiguous(),
+            aff_blk=aff.reshape(N, B).contiguous(),
+            gate_up=self.gate_up_proj_weight,
+            down=self.down_proj_weight,
+            gu_scale=self.gate_up_scale,
+            d_scale=self.down_scale,
+            tok_ids=tok.reshape(N, B).contiguous(),
+            blk_exp=b2e.reshape(N, 1).contiguous(),
+            tail_cnt=tail.to(torch.int32).contiguous(),
+            block_size=B,
+            static_blocks=S,
+            src_tag=KERNEL_SRC_TAG,
+        )
+        return out[:T].to(hidden_states.dtype)  # rows [0, T): the two cores' partials summed in-kernel
+
     # -- helpers --------------------------------------------------------------
 
     def _ep_rank_tensor(self) -> torch.Tensor:
@@ -343,6 +449,15 @@ class Qwen3OmniMoeBlock(nn.Module):
                 expert_affinities, local_expert_indices
             )
 
+        impl_name = os.environ.get("QWEN3_OMNI_MOE_CTE_IMPL") or (
+            "w8m" if self.fp8 else "shard_on_block"
+        )
+        if impl_name == "w8m":
+            output = self._prefill_moe_w8m(hidden_states, expert_affinities, padding_mask)
+            if self.moe_group.world_size > 1:
+                output = self.moe_group.reduce_scatter(output, dim=0)
+            return output
+        w8 = impl_name == "w8"
         (
             expert_affinities_masked,
             token_position_to_id,
@@ -352,7 +467,7 @@ class Qwen3OmniMoeBlock(nn.Module):
             expert_affinities=expert_affinities,
             num_local_experts=self.num_local_experts,
             num_experts_per_token=self.top_k,
-            block_size=self.block_size,
+            block_size=128 if w8 else self.block_size,
             moe_group=self.ep_tp_group,
             tp_degree=self.tp_degree,
             padding_mask=padding_mask,
@@ -362,9 +477,13 @@ class Qwen3OmniMoeBlock(nn.Module):
         # shard_on_i_hybrid: a static loop over the first blocks, then a dynamic loop that
         # stops at the last real block, so the worst-case padding blocks (~2/3 of N at
         # 2048 tokens) cost nothing: 1.4k-token prefill 296 -> 190 ms on trn2.
-        impl_name = os.environ.get("QWEN3_OMNI_MOE_CTE_IMPL") or (
-            "shard_on_i_hybrid" if self.fp8 else "shard_on_block"
-        )
+        if w8:
+            output = self._prefill_moe_w8(
+                hidden_states, expert_affinities_masked, token_position_to_id, block_to_expert, conditions
+            )
+            if self.moe_group.world_size > 1:
+                output = self.moe_group.reduce_scatter(output, dim=0)
+            return output
         hybrid = impl_name == "shard_on_i_hybrid"
         extra = {}
         if hybrid:
