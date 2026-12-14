@@ -1,0 +1,55 @@
+# Qwen3-Omni-30B-A3B on two Trainium2 chips (e.g. trn2.48xlarge cards 0 and 1, LNC=2):
+#   thinker  TP4 / EP4 on logical cores 0-3 (vLLM, this config)
+#   speech   talker + code predictor + code2wav, TP4 on cores 4-7 (speech server)
+# Start the speech server first, then the thinker:
+#
+#   python -m qwen3_omni_neuron.speech_remote --model /path/to/Qwen3-Omni-30B-A3B-Instruct \
+#       --devices 4,5,6,7 --port 29655 --deploy-config contrib/models/qwen3_omni/configs/qwen3_omni_neuron_split.yaml
+#   NEURON_VISIBLE_DEVICES=0-3 QWEN3_OMNI_MOE_SLOTS_T8=24 vllm serve /path/to/Qwen3-Omni-30B-A3B-Instruct --omni \
+#       --deploy-config contrib/models/qwen3_omni/configs/qwen3_omni_neuron_split.yaml \
+#       --stage-init-timeout 7200 --init-timeout 7200 --port 8000
+#
+# Use NEURON_VISIBLE_DEVICES (not NEURON_RT_VISIBLE_CORES) to keep the two engines apart.
+pipeline: qwen3_omni_moe_neuron
+trust_remote_code: true
+enable_prefix_caching: false
+
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    tensor_parallel_size: 4
+    enable_expert_parallel: true
+    max_model_len: 4096
+    max_num_seqs: 8
+    max_num_batched_tokens: 2048
+    async_scheduling: false
+    block_size: 32
+    # thinker KV pool: 8 x 4096 tokens (+ null block)
+    num_gpu_blocks_override: 1025
+    worker_cls: qwen3_omni_neuron.serving.Qwen3OmniSpeechWorker
+    limit_mm_per_prompt: {image: 0, video: 0, audio: 1}
+    additional_config:
+      logical_nc_config: 2
+      neuron_config:
+        ep_degree: 4
+        num_batched_tokens_buckets: [128, 512, 2048]
+        num_seqs_buckets: [1, 4, 8]
+        decode_context_length_buckets: [1024, 2048]
+      encoder_neuron_config:
+        encoder_attention_block_size: 128
+        num_encoder_input_buckets: [1, 4, 8, 16]  # 16 blocks: 4 concurrent clips, up to ~96 s total (see get_max_encoder_embed_budget)
+      qwen3_omni_speech:
+        enable: true
+        remote: "127.0.0.1:29655"  # speech server (talker + code2wav) on cores 4-7
+        default_speaker: ethan
+        frames_per_step: 8
+        frames_per_step_busy: 2
+        # talker: <= 8 concurrent sessions, paged KV; context = talker prompt + <= 4096 frames
+        max_sessions: 8
+        batch_buckets: [1, 4, 8]
+        talker_s_max: 4608
+        ctx_buckets: [1024, 4608]
+        pool_tokens: 36864
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1024

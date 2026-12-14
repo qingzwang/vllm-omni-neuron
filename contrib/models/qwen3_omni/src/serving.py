@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import time
 import zlib
 from dataclasses import dataclass, field
 
@@ -104,6 +105,8 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                 }
                 if "ctx_buckets" in cfg:
                     kw["ctx_buckets"] = tuple(int(c) for c in cfg["ctx_buckets"])
+                if "batch_buckets" in cfg:
+                    kw["batch_buckets"] = tuple(int(b) for b in cfg["batch_buckets"])
                 rt = Qwen3OmniSpeechRuntime(self.model_config.model, self.device, **kw)
                 self._qwen3_omni_speech = rt
             if rt.aux_buf is None:
@@ -122,8 +125,103 @@ class Qwen3OmniSpeechWorker(_base_worker()):
     def compile_or_warm_up_model(self):
         times = super().compile_or_warm_up_model()
         if self._speech_enabled():
-            self._speech_warmup()
+            if self._speech_remote_addr():
+                r = self._remote()
+                if r:
+                    from qwen3_omni_neuron.speech import _thinker_capture_buffer
+
+                    r.buf = _thinker_capture_buffer(self)
+                    r.warmup(r.buf)
+                    r.connect()  # waits until the speech server's graphs are warm
+            else:
+                self._speech_warmup()
         return times
+
+    # -- split deployment: speech on other cores, behind qwen3_omni_speech.remote
+    def _speech_remote_addr(self):
+        return _speech_cfg(self.vllm_config).get("remote")
+
+    def _remote(self):
+        """Thinker rank 0's RemoteSpeechClient; False on the other ranks."""
+        r = getattr(self, "_q3o_remote", None)
+        if r is None:
+            r = False
+            if self.rank == 0:
+                from qwen3_omni_neuron.speech_remote import RemoteSpeechClient
+
+                r = RemoteSpeechClient(self._speech_remote_addr(), self.device)
+                r.cfg = _speech_cfg(self.vllm_config)
+                r.pending, r.sessions, r.buf, r.t_add = {}, set(), None, {}
+                tc = self.model_config.hf_config.thinker_config
+                r.mm_ids = {tc.audio_token_id, tc.image_token_id, tc.video_token_id}
+            self._q3o_remote = r
+        return r
+
+    def _remote_execute(self, scheduler_output):
+        r = self._remote()
+        if r:
+            cfg = r.cfg
+            for q in scheduler_output.scheduled_new_reqs:
+                sp = q.sampling_params
+                xa = (getattr(sp, "extra_args", None) or {}) if sp else {}
+                if xa.get("speech", True):
+                    r.pending[q.req_id] = (
+                        list(q.prompt_token_ids or []),
+                        str(xa.get("speaker", cfg.get("default_speaker", "ethan"))),
+                        int(xa.get("max_audio_frames", cfg.get("max_audio_frames", 4096))),
+                        dataclasses.asdict(_sampling_for(q.req_id, sp, xa, cfg)),
+                    )
+            for rid in scheduler_output.finished_req_ids:
+                r.pending.pop(rid, None)
+                if rid in r.sessions:
+                    r.finish(rid)
+            for rid in getattr(scheduler_output, "speech_abort_ids", ()) or ():
+                r.pending.pop(rid, None)
+                if rid in r.sessions:
+                    r.sessions.discard(rid)
+                    r.drop(rid)
+        out = super().execute_model(scheduler_output)
+        if out is None:
+            return None
+        return self._remote_step(out)
+
+    def _remote_step(self, out):
+        r = self._remote()
+        if not r or not (r.sessions or r.pending):
+            return out
+        if not isinstance(out, ModelRunnerOutput):
+            raise RuntimeError("Qwen3-Omni speech serving needs async_scheduling=False")
+        req_ids = out.req_ids or []
+        sampled = out.sampled_token_ids
+        for i, rid in enumerate(req_ids):
+            toks = [int(t) for t in sampled[i]] if i < len(sampled) else []
+            if not toks:
+                continue
+            if rid in r.sessions:
+                r.tokens(rid, toks)
+            elif rid in r.pending:
+                prompt, spk, mf, smp = r.pending.pop(rid)
+                mm_pos = [p for p, t in enumerate(prompt) if t in r.mm_ids]
+                rows = r.gather_rows(r.buf, self._capture_rows(rid)(mm_pos)) if mm_pos else None
+                r.add(rid, prompt, toks[0], spk, mf, smp, mm_pos, rows)
+                r.t_add[rid] = time.time()
+                if len(toks) > 1:
+                    r.tokens(rid, toks[1:])
+                r.sessions.add(rid)
+        r.flush()
+        # nothing for the thinker to do (only speech draining): wait briefly for audio
+        idle = not any(sampled[i] for i in range(min(len(req_ids), len(sampled))))
+        audio, done = r.receive(wait_s=0.005 if idle and r.sessions else 0.0)
+        for rid in audio:
+            t = r.t_add.pop(rid, None)
+            if t is not None:
+                logger.debug("thinker got first audio %s %.0f ms after add", rid[-8:], 1000 * (time.time() - t))
+        for rid in done:
+            r.sessions.discard(rid)
+        if not audio and not done:
+            return out
+        base = {f.name: getattr(out, f.name) for f in dataclasses.fields(ModelRunnerOutput)}
+        return Qwen3OmniSpeechRunnerOutput(**base, speech_audio=audio, speech_done=done)
 
     def _speech_warmup(self):
         """Compile every speech graph a request can hit, so serving never stalls on neuronx-cc."""
@@ -172,6 +270,8 @@ class Qwen3OmniSpeechWorker(_base_worker()):
     def execute_model(self, scheduler_output):
         if not self._speech_enabled():
             return super().execute_model(scheduler_output)
+        if self._speech_remote_addr():
+            return self._remote_execute(scheduler_output)
         st = self._speech()
         cfg = st.cfg
         for r in scheduler_output.scheduled_new_reqs:
@@ -202,7 +302,9 @@ class Qwen3OmniSpeechWorker(_base_worker()):
 
     def sample_tokens(self, grammar_output):
         out = super().sample_tokens(grammar_output)
-        return self._speech_step(out) if self._speech_enabled() else out
+        if not self._speech_enabled():
+            return out
+        return self._remote_step(out) if self._speech_remote_addr() else self._speech_step(out)
 
     def _speech_stats(self, t_talker, frames, live):
         """Rank 0: every ~20 s log the engine-step split between thinker and talker."""
@@ -349,6 +451,15 @@ class Qwen3OmniSpeechScheduler(_base_scheduler()):
         # req_id -> [client_index, finish_reason, stop_reason]
         self._draining: dict[str, list] = {}
         self._speech_abort: set[str] = set()
+        # The talker's first two frames need the thinker's 2nd and 3rd tokens. The Neuron
+        # scheduler runs a waiting prefill before any decode, so under a burst of arrivals a
+        # request that just got its first token waits for every queued prefill (~0.3 s each)
+        # before it can speak. Hold the waiting queue for up to ``first_audio_hold`` decode
+        # steps while a speech request still needs those tokens.
+        cfg = _speech_cfg(self.vllm_config)
+        self._first_audio_tokens = int(cfg.get("first_audio_tokens", 3))
+        self._first_audio_hold = int(cfg.get("first_audio_hold", 3))
+        self._held = 0
 
     # -- request bookkeeping
     def add_request(self, request) -> None:
@@ -386,8 +497,27 @@ class Qwen3OmniSpeechScheduler(_base_scheduler()):
     def get_num_unfinished_requests(self) -> int:
         return super().get_num_unfinished_requests() + len(self._draining)
 
+    def _hold_prefills(self) -> bool:
+        if not self._speech_enabled or not self.waiting or self._held >= self._first_audio_hold:
+            return False
+        return any(
+            r.request_id in self._speech_reqs and r.num_output_tokens < self._first_audio_tokens
+            and r.num_output_tokens > 0
+            for r in self.running
+        )
+
     def schedule(self, *args, **kwargs):
-        so = super().schedule(*args, **kwargs)
+        if self._hold_prefills():
+            self._held += 1
+            held = list(self.waiting)
+            self.waiting.clear()
+            try:
+                so = super().schedule(*args, **kwargs)
+            finally:
+                self.waiting.extendleft(reversed(held))
+        else:
+            self._held = 0
+            so = super().schedule(*args, **kwargs)
         so.speech_abort_ids = self._speech_abort
         self._speech_abort = set()
         return so
@@ -447,4 +577,13 @@ class Qwen3OmniSpeechScheduler(_base_scheduler()):
             tgt.outputs.append(o)
             if fin:
                 tgt.finished_requests = (tgt.finished_requests or set()) | {rid}
+        # audio for requests whose thinker is running but produced no token this step (e.g. a
+        # step spent on another request's prefill): send it now instead of dropping it
+        for rid in list(audio):
+            req = self.requests.get(rid)
+            if req is None:
+                audio.pop(rid)  # aborted
+                continue
+            o = OmniEngineCoreOutput(request_id=rid, new_token_ids=[], multimodal_output=mm(rid))
+            out.setdefault(req.client_index, OmniEngineCoreOutputs(outputs=[])).outputs.append(o)
         return out

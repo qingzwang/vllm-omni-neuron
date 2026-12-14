@@ -671,9 +671,13 @@ class SpeechResult:
 class Qwen3OmniSpeechRuntime:
     TALKER_PREFILL_CHUNK = 4  # attention_tkg is built for <= 7 active tokens
     BLOCK = 32  # talker KV block (tokens)
-    BATCH_BUCKETS = (1, 4)  # sessions per talker call (padded up)
-    CP_BATCH = 4  # the code predictor always runs 4 rows (dense, weight-bound: padding is ~free)
-    C2W_BUCKETS = (32, 64, 128, 192, 256, 325)
+    BATCH_BUCKETS = (1, 4)  # default sessions per talker call (padded up); see batch_buckets
+    CP_BATCH = 4  # rows of the step-path code predictor (= the largest batch bucket)
+    # code2wav frame buckets. Per-frame cost is flat up to 48 frames and ~2.6x higher from 64 on
+    # (trn2: 0.45 ms/frame at 32 / 48, 1.16 at 64, 1.17 at 128), so streaming chunks are sized
+    # to fit 48 (SpeechStreamer.CHUNK + LEFT).
+    C2W_BUCKETS = (8, 16, 32, 48, 64, 128, 192, 256, 325)
+    C2W_WARM = (8, 16, 32, 48)  # the buckets streaming uses (8: the 2-frame first chunk, 5 ms)
     C2W_CHUNK, C2W_LEFT = 300, 25
 
     def __init__(
@@ -684,6 +688,7 @@ class Qwen3OmniSpeechRuntime:
         max_sessions: int = 4,
         pool_tokens: int = 32768,
         ctx_buckets: tuple[int, ...] = (2048, 8192, 32768, 69632),
+        batch_buckets: tuple[int, ...] = (1, 4),
     ):
         from transformers import AutoConfig
         from vllm.distributed.parallel_state import get_tp_group
@@ -691,6 +696,9 @@ class Qwen3OmniSpeechRuntime:
 
         t0 = time.time()
         self.device = device
+        # one fused frame graph per batch bucket; the code predictor's step path runs the largest
+        self.BATCH_BUCKETS = tuple(sorted({int(b) for b in batch_buckets}))
+        self.CP_BATCH = self.BATCH_BUCKETS[-1]
         cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
         self.cfg = cfg
         tc = cfg.talker_config
@@ -1054,7 +1062,7 @@ class Qwen3OmniSpeechRuntime:
                     [[]] * B,
                 )
         if self.rank == 0:
-            for b in c2w_buckets or self.C2W_BUCKETS[:2]:
+            for b in c2w_buckets or self.C2W_WARM:
                 self._decode_chunk(np.zeros((self.n_groups, b), np.int64), 0)
         logger.info(
             "Qwen3-Omni speech graphs warm on rank %d: %.1fs (ctx buckets %s, batch %s)",
@@ -1451,7 +1459,10 @@ class SpeechStreamer:
 
     # first audio chunk in codec frames (80 ms each); vllm-omni's GPU deploy config uses 4
     FIRST_CHUNK = int(os.environ.get("QWEN3_OMNI_FIRST_CHUNK", "2"))
-    CHUNK, LEFT = 25, 25
+    # later chunks: CHUNK new frames + LEFT frames of left context per code2wav call; 23 + 25
+    # fills the 48-frame bucket (vLLM-Omni's GPU config streams 25 + 25)
+    CHUNK = int(os.environ.get("QWEN3_OMNI_CHUNK", "23"))
+    LEFT = 25
 
     def __init__(self, rt: "Qwen3OmniSpeechRuntime", thinker_eos: int):
         self.rt = rt
@@ -1634,19 +1645,27 @@ class SpeechStreamer:
         return done_frames
 
     def pop_audio(self, req_id: str, force: bool = False):
-        """New waveform for ``req_id`` (np.float32) once a chunk is ready, else None."""
+        """New waveform for ``req_id`` (np.float32) once a chunk is ready, else None.
+
+        Each code2wav call decodes at most ``CHUNK`` new frames (``FIRST_CHUNK`` for the first
+        one) plus ``LEFT`` frames of context, so it always fits the fast buckets; a backlog
+        (the talker ran ahead) is decoded as several such calls."""
         s = self.sessions.get(req_id)
         if s is None:
             return None
-        start, F = s.audio_frames, len(s.frames)
-        need = self.FIRST_CHUNK if start == 0 else self.CHUNK
-        if F - start < (1 if (force or s.done) else need):
-            return None
-        end = F if (force or s.done) else start + need * ((F - start) // need)
-        ctx = min(self.LEFT, start)
-        codes = np.array(s.frames[start - ctx : end], dtype=np.int64).T
-        s.audio_frames = end
-        return self.rt._decode_chunk(codes, ctx)
+        flush = force or s.done
+        out = []
+        while True:
+            start, F = s.audio_frames, len(s.frames)
+            need = self.FIRST_CHUNK if start == 0 else self.CHUNK
+            if F - start < (1 if flush else need):
+                break
+            end = min(F, start + need)
+            ctx = min(self.LEFT, start)
+            codes = np.array(s.frames[start - ctx : end], dtype=np.int64).T
+            s.audio_frames = end
+            out.append(self.rt._decode_chunk(codes, ctx))
+        return np.concatenate(out) if out else None
 
     def finished(self, req_id: str) -> bool:
         s = self.sessions.get(req_id)
