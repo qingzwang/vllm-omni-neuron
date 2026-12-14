@@ -359,12 +359,30 @@ class Qwen3OmniMoeBlock(nn.Module):
         )
         # nkilib bwmm_shard_on_block accepts FP8 scales but ignores them (placeholder in
         # 0.32), so FP8 prefill uses shard_on_i, which implements per-channel W8A16.
+        # shard_on_i_hybrid: a static loop over the first blocks, then a dynamic loop that
+        # stops at the last real block, so the worst-case padding blocks (~2/3 of N at
+        # 2048 tokens) cost nothing: 1.4k-token prefill 296 -> 190 ms on trn2.
         impl_name = os.environ.get("QWEN3_OMNI_MOE_CTE_IMPL") or (
-            "shard_on_i" if self.fp8 else "shard_on_block"
+            "shard_on_i_hybrid" if self.fp8 else "shard_on_block"
         )
+        hybrid = impl_name == "shard_on_i_hybrid"
+        extra = {}
+        if hybrid:
+            # The hybrid kernel runs num_static_block blocks unconditionally, then a dynamic
+            # loop up to sum(conditions): real blocks are contiguous at the front (per-expert
+            # cumsum layout), so worst-case padding blocks cost nothing. conditions needs a
+            # trailing 0.
+            conditions = torch.nn.functional.pad(conditions.to(torch.int32), (0, 1), value=0)
+            # static blocks = frac x the balanced per-rank block count of this bucket
+            frac = float(os.environ.get("QWEN3_OMNI_MOE_STATIC_FRAC", "0.5"))
+            n_tok = hidden_states.shape[0]
+            extra["num_static_block"] = int(
+                frac * n_tok * self.top_k / (max(self.ep_degree, 1) * self.block_size)
+            )
         output = NF.moe_cte(
             implementation=getattr(MoECTEImplementation, impl_name),
             conditions=conditions,
+            **extra,
             hidden_states=hidden_states,
             expert_affinities_masked=expert_affinities_masked,
             gate_up_proj_weight=self._gate_up_4d(),
