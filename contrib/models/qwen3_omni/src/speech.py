@@ -461,6 +461,164 @@ class _TalkerPrefill(nn.Module):
         return row
 
 
+class _TalkerChunkPrefill(nn.Module):
+    """Talker prefill of one ``C``-row chunk of a long prompt (rows ``[prior, prior + C)``).
+
+    Long multimodal prompts (image / video rows, up to the thinker's 32k context) would cost
+    S^2 dense attention and every local expert on every row in ``_TalkerPrefill``. Here the
+    chunk's K/V (all heads: every rank keeps a full replica of the paged cache for the
+    decode kernel) are written to the session's blocks first, then the segmented-prefill
+    attention kernel attends each row to the prior blocks plus the causal part of the chunk,
+    all read from the cache. Attention is head-sharded: rank r computes q heads
+    [r * nq / W, (r + 1) * nq / W), which share kv head r * n_kv / W; the cache is viewed as
+    [blocks * n_kv, 1, block, d] (block b of head h = row b * n_kv + h, a free reshape) so the
+    kernel sees one kv head. Its o_proj slice is summed by an all-reduce. The routed experts
+    run sparsely (``routed_moe``: the thinker's prefill MoE kernel with bf16 weights, 128-row
+    expert blocks, only the routed blocks computed); a second all-reduce per layer
+    sums this rank's local experts and shared-expert slice, as in ``_TalkerPrefill``. The last real row's
+    logits / hidden go to the session's state row (the final chunk's call leaves them).
+    """
+
+    MOE_ROWS = 2048  # routed_moe rows per call: 2 x 2048 beats 1 x 4096 (1.07 vs 1.4 ms per layer)
+
+    def __init__(
+        self,
+        talker: "_DecoderStack",
+        state: "_SessionState",
+        *,
+        n_experts: int,
+        e0: int,
+        rope_theta: float,
+        all_reduce=None,
+        rank: int = 0,
+        world: int = 1,
+    ):
+        super().__init__()
+        self.t, self.state = talker, state
+        self.E, self.e0 = n_experts, e0
+        assert talker.n_q % world == 0 and world % talker.n_kv == 0, (talker.n_q, talker.n_kv)
+        self.rank, self.world = rank, world
+        self.all_reduce = all_reduce
+        d = 128
+        nq, nkv = talker.n_q, talker.n_kv
+        self.nqr = nq // world  # this rank's q heads, all on kv head h
+        q0, h = rank * self.nqr, rank * nkv // world
+        # rank-dependent slices live in buffers (not in the graph): one NEFF for every rank
+        dev0 = talker.inv_freq.device
+        for li in range(talker.L):  # sliced on the host (device tensors: no strided copies)
+            w = getattr(talker, f"W_qkv_{li}").cpu()
+            wo = getattr(talker, f"W_out_{li}").cpu()
+            for name, t_ in (
+                ("wq", w[:, q0 * d : (q0 + self.nqr) * d]),
+                ("wkv", w[:, nq * d :]),
+                ("wo", wo[q0 * d : (q0 + self.nqr) * d]),
+            ):
+                self.register_buffer(f"{name}_{li}", t_.contiguous().to(dev0), persistent=False)
+        self.register_buffer(
+            "kv_head", torch.tensor([h], dtype=torch.int32, device=dev0), persistent=False
+        )
+        inv = 1.0 / (rope_theta ** (torch.arange(0, d, 2, dtype=torch.float32) / d))
+        self.register_buffer("inv_freq_chunk", inv.to(talker.inv_freq.device), persistent=False)
+        EL, H, _, I = talker.expert_gate_up_0.shape  # noqa: E741
+        self.register_buffer(
+            "local_e", torch.arange(e0, e0 + EL, device=talker.inv_freq.device), persistent=False
+        )
+        dev = talker.inv_freq.device
+        # bf16 expert weights: unit dequant scales for the W8A16 kernel
+        self.register_buffer("gu_unit", torch.ones(EL, 1, 2 * I, device=dev), persistent=False)
+        self.register_buffer("d_unit", torch.ones(EL, 1, H, device=dev), persistent=False)
+
+    def forward(self, x, pos, blk, off, table, prior, last, row):
+        """x [C, H] bf16 (rows >= the real count are padding), pos [C] f32 positions,
+        blk / off [C] int64 write slots (padding -> scratch block 0), table [1, nb] int32 the
+        session's blocks covering [0, prior + C), prior [1] int32 (multiple of the block
+        size), last [1] int64 index of the last real row, row [1] int32 -> row."""
+        from vllm_neuron import functional as NF
+
+        from .kernels.moe_prefill import routed_moe
+
+        t = self.t
+        C, H = x.shape
+        nkv, d = t.n_kv, 128
+        fr = pos[:, None] * self.inv_freq_chunk[None]
+        emb = torch.cat([fr, fr], -1)
+        cos, sin = emb.cos()[:, None], emb.sin()[:, None]  # [C, 1, d]
+        kvi = torch.arange(nkv, device=x.device)
+        prior_1 = prior.reshape(1, 1)
+        nqr = self.nqr
+        table_h = table * nkv + self.kv_head
+        real = torch.arange(C, device=x.device) <= last  # padding rows get no expert slots
+        for li in range(t.L):
+            g = lambda n: getattr(t, f"{n}_{li}")  # noqa: E731
+            hs = _rms_norm(x, g("ln1_gamma").view(-1), t.eps)
+            q = torch.matmul(hs, getattr(self, f"wq_{li}")).view(C, nqr, d)
+            kv = torch.matmul(hs, getattr(self, f"wkv_{li}"))
+            k = kv[:, : nkv * d].view(C, nkv, d)
+            v = kv[:, nkv * d :].view(C, nkv, d)
+            q = _rms_norm(q, g("q_norm").view(-1), t.eps)
+            k = _rms_norm(k, g("k_norm").view(-1), t.eps)
+            q = (q.float() * cos + _TalkerPrefill._rot(q.float()) * sin).to(x.dtype)
+            k = (k.float() * cos + _TalkerPrefill._rot(k.float()) * sin).to(x.dtype)
+            g("K_cache").index_put_((blk[:, None], kvi[None, :], off[:, None]), k)
+            g("V_cache").index_put_((blk[:, None], kvi[None, :], off[:, None]), v)
+            kc, vc = g("K_cache"), g("V_cache")
+            a = NF.segmented_attention(
+                q.transpose(0, 1).contiguous(),  # [nqr, C, d]
+                k_cache=kc.view(-1, 1, kc.shape[2], d),
+                v_cache=vc.view(-1, 1, vc.shape[2], d),
+                block_tables=table_h,
+                prior_tokens=prior_1,
+                block_size=t.block,
+                kv_segment_size=C,
+                scale=t.scale,
+                tp_q=True,
+                tp_out=False,
+            )  # [nqr, C, d]
+            o = torch.matmul(a.transpose(0, 1).reshape(C, nqr * d), getattr(self, f"wo_{li}"))
+            if self.all_reduce is not None:
+                o = self.all_reduce(o)
+            x = x + o
+            h2 = _rms_norm(x, g("ln2_gamma").view(-1).to(x.dtype), t.eps)
+            # routed experts: full router, this rank's experts only, sparse blocks
+            probs = torch.softmax(torch.matmul(h2, g("router_w")).float(), -1)
+            tv, ti = torch.topk(probs, t.top_k, -1)
+            tv = tv / tv.sum(-1, keepdim=True)
+            w = torch.zeros(C, self.E, device=x.device, dtype=torch.float32).scatter(1, ti, tv)
+            gu = g("expert_gate_up")  # [EL, H, 2, I]
+            aff = torch.index_select(w, 1, self.local_e)
+            M = min(C, self.MOE_ROWS)  # the kernel is fastest per row at <= 2048 rows
+            moe = torch.cat(
+                [
+                    routed_moe(
+                        h2[m : m + M],
+                        aff[m : m + M],
+                        gu,
+                        g("expert_down"),
+                        self.gu_unit,
+                        self.d_unit,
+                        t.top_k,
+                        real[m : m + M],
+                        unit_scale=True,
+                    )
+                    for m in range(0, C, M)
+                ]
+            )
+            sgu = g("shared_gate_up")  # [H, 2, Isr]
+            sh = torch.nn.functional.silu(torch.matmul(h2, sgu[:, 0])) * torch.matmul(h2, sgu[:, 1])
+            sh = torch.matmul(sh, g("shared_down")) * torch.sigmoid(
+                torch.matmul(h2, g("shared_gate_w"))
+            )
+            mlp = moe.to(x.dtype) + sh
+            if self.all_reduce is not None:
+                mlp = self.all_reduce(mlp)
+            x = x + mlp
+        hn = _rms_norm(torch.index_select(x, 0, last), t.norm_w, t.eps)
+        logits = torch.matmul(hn, t.head_w.t()).float()
+        self.state.logits.index_copy_(0, row, logits)
+        self.state.h.index_copy_(0, row, hn)
+        return row
+
+
 class _StateIO(nn.Module):
     """Read one session's talker state row, or clear its repetition history (``reset=True``)."""
 
@@ -669,7 +827,10 @@ class SpeechResult:
 
 
 class Qwen3OmniSpeechRuntime:
-    TALKER_PREFILL_CHUNK = 4  # attention_tkg is built for <= 7 active tokens
+    # talker prefill of prompts > CTE_BUCKETS[-1] rows: chunks of CHUNK_ROWS[0] rows up to that
+    # many, else CHUNK_ROWS[-1] (segmented attention re-reads the prior per chunk: 4096-row
+    # chunks cost ~0.54 s of attention over a 32k prompt vs 0.73 s with 2048)
+    CHUNK_ROWS = (2048, 4096)
     BLOCK = 32  # talker KV block (tokens)
     BATCH_BUCKETS = (1, 4)  # default sessions per talker call (padded up); see batch_buckets
     CP_BATCH = 4  # rows of the step-path code predictor (= the largest batch bucket)
@@ -961,7 +1122,6 @@ class Qwen3OmniSpeechRuntime:
                     code_b.register_buffer(nm, getattr(self.code, nm), persistent=False)
             self.frame_c[b] = comp(_FrameGraph(code_b, self.step))
         # Whole-prompt talker prefill (context encoding) for prompts <= CTE_BUCKETS[-1] rows.
-        self.use_cte = True
         self.cte_c = comp(
             _TalkerPrefill(
                 self.talker,
@@ -970,6 +1130,18 @@ class Qwen3OmniSpeechRuntime:
                 e0=e0,
                 rope_theta=_rope_theta(txt),
                 all_reduce=tp.all_reduce,
+            )
+        )
+        self.chunk_c = comp(
+            _TalkerChunkPrefill(
+                self.talker,
+                self.state,
+                n_experts=E,
+                e0=e0,
+                rope_theta=_rope_theta(txt),
+                all_reduce=tp.all_reduce,
+                rank=self.rank,
+                world=self.world,
             )
         )
         self.free_rows = list(range(max_sessions))
@@ -1035,22 +1207,14 @@ class Qwen3OmniSpeechRuntime:
         zero_c = torch.zeros(self.CP_BATCH, self.n_groups - 1, self.cp_emb[0].shape[0])
         self.read_state(pad)
         self.reset_row(pad)
-        if self.use_cte:
-            for S in self.CTE_BUCKETS:  # whole-prompt prefill (padding -> scratch block 0)
-                self._talker_cte(
-                    torch.zeros(S, H, dtype=torch.bfloat16), [0] * (-(-S // self.BLOCK)), pad
-                )
+        for S in self.CTE_BUCKETS:  # whole-prompt prefill (padding -> scratch block 0)
+            self._talker_cte(
+                torch.zeros(S, H, dtype=torch.bfloat16), [0] * (-(-S // self.BLOCK)), pad
+            )
         for ctx in self.ctx_buckets:
-            nb = ctx // self.BLOCK
-            for S in sorted({self.TALKER_PREFILL_CHUNK, 1}):  # prefill chunks
-                with torch.no_grad():
-                    self.step_c(
-                        self._dev(torch.zeros(1, S, H, dtype=torch.bfloat16)),
-                        self._dev(torch.zeros(1, S, dtype=torch.int32)),
-                        self._dev(torch.zeros(1, nb, dtype=torch.int32)),
-                        self._dev(torch.zeros(1, S, dtype=torch.int32)),
-                        self._dev(torch.tensor([pad], dtype=torch.int32)),
-                    )
+            for C in self.CHUNK_ROWS:  # long-prompt prefill chunks (all writes -> scratch)
+                if ctx >= C:
+                    self._talker_chunk(torch.zeros(C, H, dtype=torch.bfloat16), 0, [0], ctx, pad, C)
             for B in self.BATCH_BUCKETS:  # fused decode frames
                 self.frame_step(
                     [pad] * B,
@@ -1111,34 +1275,53 @@ class Qwen3OmniSpeechRuntime:
                 self._dev(torch.tensor([row], dtype=torch.int32)),
             ).cpu()
 
-    def talker_prefill(self, rows_in: torch.Tensor, blocks: list[int], row: int) -> None:
-        """Run a session's prefill rows [Np, H] (host bf16) into its blocks and state row."""
-        if self.use_cte and 0 < rows_in.shape[0] <= self.CTE_BUCKETS[-1]:
-            return self._talker_cte(rows_in, blocks, row)
-        Np, c, pos, k = rows_in.shape[0], self.TALKER_PREFILL_CHUNK, 0, 0
-        r = None
-        while pos < Np:
-            n = c if Np - pos >= c else 1
-            nb = self._bucket(pos + n) // self.BLOCK
-            p = torch.arange(pos, pos + n, dtype=torch.int32).view(1, n)
-            sl = torch.tensor(
-                [[self._slot(blocks, q) for q in range(pos, pos + n)]], dtype=torch.int32
+    def _talker_chunk(self, rows: torch.Tensor, c0: int, blocks: list[int], ctx: int, row, C):
+        """Rows [n <= C, H] of a session's prompt at positions [c0, c0 + n) in a C-row chunk,
+        over the context bucket ``ctx`` (>= c0 + C)."""
+        H = rows.shape[1]
+        n = rows.shape[0]
+        x = torch.zeros(C, H, dtype=torch.bfloat16)
+        x[:n] = rows
+        blk = torch.zeros(C, dtype=torch.int64)
+        off = torch.zeros(C, dtype=torch.int64)
+        if n and blocks != [0]:
+            p = torch.arange(c0, c0 + n)
+            blk[:n] = torch.tensor(blocks, dtype=torch.int64)[p // self.BLOCK]
+            off[:n] = p % self.BLOCK
+        table = torch.tensor([self._table(blocks, ctx // self.BLOCK)], dtype=torch.int32)
+        with torch.no_grad():
+            return self.chunk_c(
+                self._dev(x),
+                self._dev(torch.arange(c0, c0 + C, dtype=torch.float32)),
+                self._dev(blk),
+                self._dev(off),
+                self._dev(table),
+                self._dev(torch.tensor([c0], dtype=torch.int32)),
+                self._dev(torch.tensor([max(n, 1) - 1], dtype=torch.int64)),
+                self._dev(torch.tensor([row], dtype=torch.int32)),
             )
-            tb = torch.tensor([self._table(blocks, nb)], dtype=torch.int32)
-            with torch.no_grad():
-                r = self.step_c(
-                    self._dev(rows_in[pos : pos + n].view(1, n, -1).contiguous()),
-                    self._dev(p),
-                    self._dev(tb),
-                    self._dev(sl),
-                    self._dev(torch.tensor([row], dtype=torch.int32)),
-                )
-            pos += n
-            k += 1
-            if k % self.SYNC_EVERY == 0:
-                r.cpu()  # bound the runtime's async execution queue ("Execution Queue Full")
-        if r is not None:
-            r.cpu()
+
+    def talker_prefill(self, rows_in: torch.Tensor, blocks: list[int], row: int) -> None:
+        """Run a session's prefill rows [Np, H] (host bf16) into its blocks and state row:
+        one dense graph up to CTE_BUCKETS[-1] rows, else CHUNK_ROWS-row chunks over the
+        paged KV (segmented attention, sparse experts)."""
+        Np = rows_in.shape[0]
+        if Np <= self.CTE_BUCKETS[-1]:
+            return self._talker_cte(rows_in, blocks, row)
+        C = next((c for c in self.CHUNK_ROWS if Np <= c), self.CHUNK_ROWS[-1])
+        r, t0 = None, time.time()
+        for k, c0 in enumerate(range(0, Np, C)):
+            r = self._talker_chunk(rows_in[c0 : c0 + C], c0, blocks, self._bucket(c0 + C), row, C)
+            if (k + 1) % self.SYNC_EVERY == 0:
+                r.cpu()
+        r.cpu()
+        if self.rank == 0:
+            logger.info(
+                "talker prefill: %d rows in %d chunks, %.0f ms",
+                Np,
+                -(-Np // C),
+                1e3 * (time.time() - t0),
+            )
 
     def talker_step(
         self, acc_d, text: torch.Tensor, pos: list[int], blocks: list[list[int]], rows: list[int]
@@ -1514,6 +1697,14 @@ class SpeechStreamer:
         rt = self.rt
         eos_row = rt._text_projection([rt.cfg.tts_eos_token_id])[0]
         max_frames = min(max_frames, rt.talker_s_max - prefill.shape[0])
+        if max_frames < self.FIRST_CHUNK:
+            logger.warning(
+                "speech for %s: talker prompt of %d rows leaves no room in talker_s_max=%d; "
+                "no audio for this request",
+                req_id,
+                prefill.shape[0],
+                rt.talker_s_max,
+            )
         sampling = sampling or SpeechSampling()
         s = SpeechSession(
             req_id,
@@ -1528,7 +1719,10 @@ class SpeechStreamer:
             t_add=time.time(),
         )
         self.sessions[req_id] = s
-        self.queue.append(req_id)
+        if max_frames < self.FIRST_CHUNK:
+            s.done, s.prefill = True, None
+        else:
+            self.queue.append(req_id)
         return s
 
     def drop(self, req_id: str) -> None:

@@ -130,33 +130,40 @@ def _block(
         engine=nisa.engine.sync,
         oob_mode=oob,
     )
-    # scale rows (14 KB) -> broadcast to the 128 partitions on the PE (ones[1, P] x row): a
-    # stride-0 broadcast DMA would read them 128 times (1.8 MB per block)
-    srow = bufs["srow"]
-    nisa.dma_copy(
-        dst=srow[0:1, 0 : 2 * I],
-        src=gu_scale.ap(
-            pattern=[[2 * I, 1], [1, 1], [1, 2 * I]], offset=0, scalar_offset=reg, indirect_dim=0
-        ),
-        dge_mode=nisa.dge_mode.hwdge,
-        engine=nisa.engine.scalar,
-        oob_mode=oob,
-    )
-    nisa.dma_copy(
-        dst=srow[0:1, 2 * I : 2 * I + H],
-        src=d_scale.ap(
-            pattern=[[H, 1], [1, 1], [1, H]], offset=0, scalar_offset=reg, indirect_dim=0
-        ),
-        dge_mode=nisa.dge_mode.hwdge,
-        engine=nisa.engine.sync,
-        oob_mode=oob,
-    )
-    for j in range((2 * I + H) // FMAX):
-        pb = nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum)
-        nisa.nc_matmul(dst=pb, stationary=bufs["ones"], moving=srow[0:1, j * FMAX : (j + 1) * FMAX])
-        o = j * FMAX
-        dst = sg[:, o : o + FMAX] if o < 2 * I else sd[:, o - 2 * I : o - 2 * I + FMAX]
-        nisa.tensor_copy(dst=dst, src=pb, engine=nisa.engine.scalar)
+    unit = bufs["unit"]  # bf16 weights: no dequant scales
+    if not unit:
+        # scale rows (14 KB) -> broadcast to the 128 partitions on the PE (ones[1, P] x row): a
+        # stride-0 broadcast DMA would read them 128 times (1.8 MB per block)
+        srow = bufs["srow"]
+        nisa.dma_copy(
+            dst=srow[0:1, 0 : 2 * I],
+            src=gu_scale.ap(
+                pattern=[[2 * I, 1], [1, 1], [1, 2 * I]],
+                offset=0,
+                scalar_offset=reg,
+                indirect_dim=0,
+            ),
+            dge_mode=nisa.dge_mode.hwdge,
+            engine=nisa.engine.scalar,
+            oob_mode=oob,
+        )
+        nisa.dma_copy(
+            dst=srow[0:1, 2 * I : 2 * I + H],
+            src=d_scale.ap(
+                pattern=[[H, 1], [1, 1], [1, H]], offset=0, scalar_offset=reg, indirect_dim=0
+            ),
+            dge_mode=nisa.dge_mode.hwdge,
+            engine=nisa.engine.sync,
+            oob_mode=oob,
+        )
+        for s0, n, dst in ((0, 2 * I, sg), (2 * I, H, sd)):
+            for o in range(0, n, FMAX):
+                w = min(FMAX, n - o)
+                pb = nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum)
+                nisa.nc_matmul(
+                    dst=pb[:, 0:w], stationary=bufs["ones"], moving=srow[0:1, s0 + o : s0 + o + w]
+                )
+                nisa.tensor_copy(dst=dst[:, o : o + w], src=pb[:, 0:w], engine=nisa.engine.scalar)
 
     # ---- gather the block's token rows, transpose to [h (k-tiles), tokens]
     xb = nl.ndarray((P, H), dtype=bf, buffer=nl.sbuf)
@@ -174,15 +181,16 @@ def _block(
             nisa.nc_transpose(dst=tp[:, j, :], data=xb[:, k * P : (k + 1) * P])
         nisa.tensor_copy(dst=xT[:, kq * 4 : kq * 4 + 4, :], src=tp)
 
-    # ---- gate | up: [tokens, 2I] in PSUM (3 banks), FP8 weights as the moving operand
-    NG = 2 * I // FMAX
+    # ---- gate | up: [tokens, 2I] in PSUM, the (FP8 or bf16) weights as the moving operand
+    NG = -(-2 * I // FMAX)
+    gw = [min(FMAX, 2 * I - j * FMAX) for j in range(NG)]  # the last bank may be partial
     ps = [nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum) for _ in range(NG)]
     for k in range(KT):
         for j in range(NG):
             nisa.nc_matmul(
-                dst=ps[j],
+                dst=ps[j][:, 0 : gw[j]],
                 stationary=xT[:, k, :],
-                moving=wg[:, k, j * FMAX : (j + 1) * FMAX],
+                moving=wg[:, k, j * FMAX : j * FMAX + gw[j]],
                 accumulate=(k > 0),
             )
     # dequant on eviction; act = silu(g * sg) * (u * su), [tokens, I]
@@ -192,6 +200,11 @@ def _block(
         for lo, hi, dst, o in ((0, I, g, 0), (I, 2 * I, u, I)):
             a, b = max(lo, j * FMAX), min(hi, (j + 1) * FMAX)
             if a >= b:
+                continue
+            if unit:
+                nisa.tensor_copy(
+                    dst=dst[:, a - o : b - o], src=ps[j][:, a - j * FMAX : b - j * FMAX]
+                )
                 continue
             nisa.tensor_tensor(
                 dst=dst[:, a - o : b - o],
@@ -226,6 +239,11 @@ def _block(
     # near-tie token)
     y = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
     for j in range(ND):
+        if unit:
+            nisa.tensor_scalar(
+                dst=y[:, j * FMAX : (j + 1) * FMAX], data=pd[j], op0=nl.multiply, operand0=aff
+            )
+            continue
         nisa.scalar_tensor_tensor(
             dst=y[:, j * FMAX : (j + 1) * FMAX],
             data=pd[j],
@@ -250,6 +268,7 @@ def moe_prefill_w8m(
     tail_cnt,
     static_blocks: int = 32,
     src_tag: int = 0,
+    unit_scale: bool = False,
 ):
     """In-kernel slot mapping. aff_t [EL, T] f32: the local experts' routing weights (0 = not
     routed / padding). blk_tab [N, 2] int32: per block (expert, list row e * T / 128 + j) for
@@ -296,14 +315,18 @@ def moe_prefill_w8m(
         lflat.reshape((R, P)),
         aff_t.reshape((EL * T, 1)),
     )
-    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks)
+    return _moe_body(
+        hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks, unit_scale
+    )
 
 
-def _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks):
+def _moe_body(
+    hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks, unit_scale=False
+):
     T, H = hidden.shape
     EL, I, _ = down.shape  # noqa: E741
     assert N % 2 == 0 and static_blocks % 2 == 0
-    assert H % FMAX == 0 and (2 * I) % FMAX == 0 and I % P == 0
+    assert H % FMAX == 0 and I % P == 0 and (H // P) % 4 == 0
     _, n_prgs, c = get_verified_program_sharding_info("moe_prefill_w8m", (0, 1), 2)
     assert n_prgs == 2, "moe_prefill_w8m runs on both cores of an LNC=2 core"
     KT, MT = H // P, I // P
@@ -330,6 +353,7 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, stat
             "off": nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf),
             "reg": nisa.register_alloc(),
             "reg_off": nisa.register_alloc(),
+            "unit": unit_scale,
         }
 
     ones = nl.ndarray((1, P), dtype=f32, buffer=nl.sbuf)
@@ -374,3 +398,73 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, stat
         )
     nisa.core_barrier(out, (0, 1))
     return out
+
+
+def routed_moe(
+    hidden_states,
+    expert_affinities,
+    gate_up,
+    down,
+    gu_scale,
+    d_scale,
+    top_k,
+    padding_mask=None,
+    unit_scale=False,
+):
+    """One EP rank's routed experts over T tokens: hidden_states [T, H], expert_affinities
+    [T, EL] (the local experts' routing weights, 0 = not routed), weights as in
+    moe_prefill_w8m (FP8 + per-channel scales, or bf16 with unit_scale=True: scales unused); padding_mask [T] bool
+    (True = real). Builds the per-expert block table on the device (blocks of 128 slots,
+    worst-case count; blocks past the real ones run as no-ops of the dynamic tail) -> [T, H]."""
+    import torch
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+    from vllm_neuron.utils.hardware_config import get_logical_nc_config
+
+    from .thinker_decode_megakernel import KERNEL_SRC_TAG
+
+    B, EL = 128, expert_affinities.shape[1]
+    T, H = hidden_states.shape
+    dev = hidden_states.device
+    a = expert_affinities.to(torch.float32)
+    if padding_mask is not None:
+        a = a * padding_mask.reshape(T, 1).to(torch.float32)
+    a_t = a.t().contiguous()  # [EL, T]
+    cnt = (a_t != 0).to(torch.float32).sum(dim=1)  # [EL] exact in f32 (<= T)
+    nb = torch.floor((cnt + (B - 1)) / B)
+    tri = torch.tril(torch.ones(EL, EL, device=dev, dtype=torch.float32))
+    cum = (tri @ nb.reshape(EL, 1)).reshape(EL)  # inclusive cumsum of blocks per expert
+    excl = cum - nb
+    # worst-case block count (each expert's last block partial), even
+    N = min(-(-T * min(top_k, EL) // B) + EL, T * min(top_k, EL))
+    N += N % 2
+    b = torch.arange(N, device=dev, dtype=torch.float32)
+    e_b = (
+        (cum.reshape(1, EL) <= b.reshape(N, 1)).to(torch.float32).sum(dim=1)
+    )  # [N] expert, EL = empty
+    onehot = e_b.reshape(N, 1) == torch.arange(EL, device=dev, dtype=torch.float32).reshape(1, EL)
+    j_b = b - (onehot.to(torch.float32) * excl.reshape(1, EL)).sum(dim=1)
+    off = torch.where(
+        e_b < EL, e_b * (T // B) + j_b, torch.full_like(e_b, EL * (T // B))
+    )  # list row
+    tab = torch.stack([e_b, off], dim=1).to(torch.int32)
+    n_real = cum[EL - 1 : EL].to(torch.int32)
+    # unrolled blocks (the next block's weights load during the current one); the rest run
+    # in a dynamic loop. 1.4k tokens: 32 -> 118 ms vs 16 -> 130; 100 tokens: 16 is best
+    S = min(16 if T <= 128 else 32, N)
+    # both cores MUST run the same number of tail iterations (else the collectives hang)
+    nt = ((n_real - S + 1) // 2).clamp(min=0)
+    tail = torch.cat([nt, nt]).reshape(1, 2).to(torch.int32)
+    out = wrap_nki(moe_prefill_w8m)[get_logical_nc_config()](
+        hidden=hidden_states.to(torch.bfloat16).contiguous(),
+        aff_t=a_t,
+        gate_up=gate_up,
+        down=down,
+        gu_scale=gu_scale,
+        d_scale=d_scale,
+        blk_tab=tab,
+        tail_cnt=tail,
+        static_blocks=S,
+        src_tag=KERNEL_SRC_TAG,
+        unit_scale=unit_scale,
+    )
+    return out[:T].to(hidden_states.dtype)

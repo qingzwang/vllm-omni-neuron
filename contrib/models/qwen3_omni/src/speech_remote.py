@@ -38,7 +38,7 @@ import torch.nn as nn
 logger = logging.getLogger(__name__)
 
 AUTHKEY = b"qwen3-omni-neuron-speech"
-STAGE_ROWS = 2048  # multimodal rows per request the server stages (> 1404 encoder tokens)
+STAGE_ROWS = 32768  # multimodal rows per request the server stages (<= max_model_len)
 
 
 def parse_address(addr: str) -> tuple[str, int]:

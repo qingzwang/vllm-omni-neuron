@@ -317,6 +317,9 @@ def thinker_decode_body(
     sbuf_flow: int = 0,
     prefetch: int = 1,
     src_tag: int = 0,  # unused: see kernel_src_tag
+    fp8_packed: bool = False,
+    k_scale=None,
+    v_scale=None,
 ):
     """Run ``len(K_caches)`` decoder layers; returns (hidden, aux_hidden).
 
@@ -444,6 +447,9 @@ def thinker_decode_body(
                         active_blocks_table=active_blocks_table,
                         K_cache=K_caches[li],
                         V_cache=V_caches[li],
+                        fp8_packed=fp8_packed,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
                         attention_mask=attention_mask,
                         sink=None,
                         update_cache=True,
@@ -524,6 +530,9 @@ def thinker_decode_body(
                 active_blocks_table=active_blocks_table,
                 K_cache=K_caches[li],
                 V_cache=V_caches[li],
+                fp8_packed=fp8_packed,
+                k_scale=k_scale,
+                v_scale=v_scale,
                 attention_mask=attention_mask,
                 sink=None,
                 update_cache=True,
@@ -629,6 +638,8 @@ LAYER_PARAMS = (
     "expert_gate_up_scale",  # FP8 experts: [E_local, 2, I] fp32 per-channel dequant scales
     "expert_down_scale",  # FP8 experts: [E_local, H] fp32
 )
+# FP8 KV cache (kv_cache_dtype fp8): [1, 1] quantization multipliers, None = bf16 KV
+_OPT_PARAMS = ("k_scale", "v_scale")
 _STATIC_PARAMS = (
     ("replica_mesh", "((0, 1, 2, 3),)"),
     ("eps", "1e-6"),
@@ -642,6 +653,7 @@ _STATIC_PARAMS = (
     ("sbuf_flow", "0"),
     ("prefetch", "1"),
     ("src_tag", "0"),
+    ("fp8_packed", "False"),
 )
 
 
@@ -678,6 +690,7 @@ def _build_entry():
     params = (
         list(_SHARED_PARAMS)
         + [f"{x}=None" for n in LAYER_PARAMS for x in layer_names[n]]
+        + [f"{n}=None" for n in _OPT_PARAMS]
         + [f"{n}={d}" for n, d in _STATIC_PARAMS]
     )
     lines = [f"def qwen3_omni_thinker_decode({', '.join(params)}):"]
@@ -686,7 +699,8 @@ def _build_entry():
     shared = ", ".join(_SHARED_PARAMS)
     lists = ", ".join(LAYER_PARAMS)
     statics = ", ".join(f"{n}={n}" for n, _ in _STATIC_PARAMS)
-    lines.append(f"    return thinker_decode_body({shared}, {lists}, {statics})")
+    opts = ", ".join(f"{n}={n}" for n in _OPT_PARAMS)
+    lines.append(f"    return thinker_decode_body({shared}, {lists}, {statics}, {opts})")
     src = "\n".join(lines) + "\n"
     filename = "<qwen3_omni_thinker_decode_entry>"
     linecache.cache[filename] = (len(src), None, src.splitlines(True), filename)

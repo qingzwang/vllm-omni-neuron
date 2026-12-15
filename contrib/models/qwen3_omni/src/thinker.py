@@ -21,6 +21,7 @@ import logging
 
 import torch
 import torch.nn as nn
+from nkilib.core.utils.common_types import NormType
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm_neuron import functional as NF
@@ -134,6 +135,124 @@ def expert_down_loader(
 
 
 # ---------------------------------------------------------------------------
+# Attention with an optional FP8 KV cache
+# ---------------------------------------------------------------------------
+
+# FP8 KV (kv_cache_dtype fp8 + neuron_config fp8_packed_kv): cache = clamp(x) in e4m3 (trn2 range
+# +-240) with unit scales. HF thinker on audio + text prompts: max |K| (post QK-norm + RoPE) 144,
+# max |V| 13.6 over the 48 layers, so no scaling is needed to stay in range (a V scale would also
+# have to be divided out of every layer's O-proj in decode).
+
+
+def _speech_enabled() -> bool:
+    from vllm.config import get_current_vllm_config
+
+    ac = getattr(get_current_vllm_config(), "additional_config", None) or {}
+    return bool((ac.get("qwen3_omni_speech") or {}).get("enable", False))
+
+
+def _is_fp8(t) -> bool:
+    return t is not None and t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+class Qwen3OmniThinkerAttention(Qwen3VLTextAttention):
+    """``Qwen3VLTextAttention`` plus an FP8 KV cache: prefill quantizes K / V on write (K in
+    the packed layout ``[blocks, 1, block / 2, d, 2]`` the segmented-prefill and decode kernels
+    read). The decode path is the thinker megakernel (``fp8_packed`` + unit k / v scales)."""
+
+    @property
+    def kv_fp8(self) -> bool:
+        return _is_fp8(self.k_cache)
+
+    @property
+    def fp8_packed(self) -> bool:
+        return self.kv_fp8 and self.k_cache.dim() == self.v_cache.dim() + 1
+
+    def forward_prefill(self, hidden_states, positions, position_embeddings, attn_metadata=None):
+        if attn_metadata is None or not self.kv_fp8:
+            return super().forward_prefill(
+                hidden_states, positions, position_embeddings, attn_metadata
+            )
+        from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
+        from vllm_neuron.model.kv_cache import paged_slot_indices
+        from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX, validate_fp8_segmented_supported
+
+        hidden_states = hidden_states.to(self.dtype)
+        tokens = hidden_states.shape[0]
+        cos, sin = position_embeddings
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+            cos_cache=torch.cat((cos, cos), dim=-1).unsqueeze(0),
+            sin_cache=torch.cat((sin, sin), dim=-1).unsqueeze(0),
+            num_q_heads=self.num_attention_heads_per_rank,
+            num_kv_heads=self.num_key_value_heads_per_rank,
+            d_head=self.head_dim,
+            qk_norm_pre_rope_q_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_k_norm=NormType.RMS_NORM,
+            qk_norm_pre_rope_eps=self.rms_norm_eps,
+            qk_norm_pre_rope_q_gamma=self.q_layernorm.weight.unsqueeze(0),
+            qk_norm_pre_rope_k_gamma=self.k_layernorm.weight.unsqueeze(0),
+        ).squeeze(0)
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        nh, nkh, d = (
+            self.num_attention_heads_per_rank,
+            self.num_key_value_heads_per_rank,
+            self.head_dim,
+        )
+        q = q.view(tokens, nh, d).transpose(0, 1)
+        k = k.view(tokens, nkh, d).transpose(0, 1)
+        v = v.view(tokens, nkh, d).transpose(0, 1)
+
+        md = attn_metadata[f"layers.{self.layer_idx}.self_attn"]
+        slot_mapping, block_size = md["slot_mapping"], md["block_size"]
+        kv_segment_size = md.get("kv_segment_size")
+        blk, off = paged_slot_indices(slot_mapping, block_size, self.k_cache.shape[0])
+        dt = self.k_cache.dtype
+        k_q = k.reshape(-1, d).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(dt)
+        v_q = v.reshape(-1, d).clamp(-FP8_CLAMP_MAX, FP8_CLAMP_MAX).to(dt)
+        heads = torch.arange(nkh, dtype=torch.long, device=hidden_states.device)
+        heads = heads.repeat_interleave(slot_mapping.shape[0])
+        blk, off = blk.repeat(nkh), off.repeat(nkh)
+        self.v_cache.index_put_((blk, heads, off), v_q)
+        if self.fp8_packed:
+            scatter_packed_k(self.k_cache, k_q, blk, heads, off)
+        else:
+            self.k_cache.index_put_((blk, heads, off), k_q)
+
+        if kv_segment_size:
+            validate_fp8_segmented_supported(True, self.fp8_packed)
+            attn = NF.segmented_attention(
+                q,
+                k_cache=self.k_cache,
+                v_cache=self.v_cache,
+                block_tables=md["block_table_tensor"],
+                prior_tokens=md.get("cached_seq_len"),
+                block_size=block_size,
+                kv_segment_size=kv_segment_size,
+                scale=self.scaling,
+                tp_q=True,
+                tp_out=True,
+                fp8_packed=self.fp8_packed,
+                allow_vector_exp=False,
+            )
+        else:  # one-shot prefill: attend over this chunk's bf16 K / V
+            g = self.num_key_value_groups
+            attn = NF.flash_attention(
+                q.transpose(1, 2),
+                k.repeat_interleave(g, dim=0).transpose(1, 2),
+                v.repeat_interleave(g, dim=0),
+                scale=self.scaling,
+                tp_q=False,
+                tp_out=True,
+            )
+        out = NF.o_proj(attn.to(self.dtype).unsqueeze(0), self.o_proj_weight).squeeze(0)
+        if self.world_size > 1:
+            out = self.tp_group.reduce_scatter(out, dim=0)
+        return out.contiguous()
+
+
+# ---------------------------------------------------------------------------
 # MoE block
 # ---------------------------------------------------------------------------
 
@@ -240,61 +359,19 @@ class Qwen3OmniMoeBlock(nn.Module):
         self.register_buffer("down_scale", s_dn.contiguous().to(dev), persistent=False)
 
     def _prefill_moe_w8m(self, hidden_states, expert_affinities, padding_mask):
-        """FP8 prefill MoE with the slot mapping built in-kernel (moe_prefill_w8m): only the
-        per-expert counts and the [N, 2] block table are computed here."""
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-        from vllm_neuron.utils.hardware_config import get_logical_nc_config
+        """FP8 prefill MoE with the slot mapping built in-kernel (moe_prefill_w8m)."""
+        from .kernels.moe_prefill import routed_moe
 
-        from .kernels.moe_prefill import moe_prefill_w8m
-        from .kernels.thinker_decode_megakernel import KERNEL_SRC_TAG
-
-        B, EL = 128, self.num_local_experts
-        T, H = hidden_states.shape
-        dev = hidden_states.device
-        a = expert_affinities.to(torch.float32)
-        if padding_mask is not None:
-            a = a * padding_mask.reshape(T, 1).to(torch.float32)
-        a_t = a.t().contiguous()  # [EL, T]
-        cnt = (a_t != 0).to(torch.float32).sum(dim=1)  # [EL] exact in f32 (<= T)
-        nb = torch.floor((cnt + (B - 1)) / B)
-        tri = torch.tril(torch.ones(EL, EL, device=dev, dtype=torch.float32))
-        cum = (tri @ nb.reshape(EL, 1)).reshape(EL)  # inclusive cumsum of blocks per expert
-        excl = cum - nb
-        # worst-case block count (each expert's last block partial), even
-        N = min(-(-T * min(self.top_k, EL) // B) + EL, T * min(self.top_k, EL))
-        N += N % 2
-        b = torch.arange(N, device=dev, dtype=torch.float32)
-        e_b = (
-            (cum.reshape(1, EL) <= b.reshape(N, 1)).to(torch.float32).sum(dim=1)
-        )  # [N] expert, EL = empty
-        onehot = e_b.reshape(N, 1) == torch.arange(EL, device=dev, dtype=torch.float32).reshape(
-            1, EL
+        return routed_moe(
+            hidden_states,
+            expert_affinities,
+            self.gate_up_proj_weight,
+            self.down_proj_weight,
+            self.gate_up_scale,
+            self.down_scale,
+            self.top_k,
+            padding_mask,
         )
-        j_b = b - (onehot.to(torch.float32) * excl.reshape(1, EL)).sum(dim=1)
-        off = torch.where(
-            e_b < EL, e_b * (T // B) + j_b, torch.full_like(e_b, EL * (T // B))
-        )  # list row
-        tab = torch.stack([e_b, off], dim=1).to(torch.int32)
-        n_real = cum[EL - 1 : EL].to(torch.int32)
-        # unrolled blocks (the next block's weights load during the current one); the rest run
-        # in a dynamic loop. 1.4k tokens: 32 -> 118 ms vs 16 -> 130; 100 tokens: 16 is best
-        S = min(16 if T <= 128 else 32, N)
-        # both cores MUST run the same number of tail iterations (else the collectives hang)
-        nt = ((n_real - S + 1) // 2).clamp(min=0)
-        tail = torch.cat([nt, nt]).reshape(1, 2).to(torch.int32)
-        out = wrap_nki(moe_prefill_w8m)[get_logical_nc_config()](
-            hidden=hidden_states.to(torch.bfloat16).contiguous(),
-            aff_t=a_t,
-            gate_up=self.gate_up_proj_weight,
-            down=self.down_proj_weight,
-            gu_scale=self.gate_up_scale,
-            d_scale=self.down_scale,
-            blk_tab=tab,
-            tail_cnt=tail,
-            static_blocks=S,
-            src_tag=KERNEL_SRC_TAG,
-        )
-        return out[:T].to(hidden_states.dtype)
 
     # -- helpers --------------------------------------------------------------
 
@@ -368,7 +445,7 @@ class Qwen3OmniThinkerDecoderLayer(nn.Module):
         self.input_layernorm = Qwen3VLTextRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
         )
-        self.self_attn = Qwen3VLTextAttention(config, layer_idx=layer_idx)
+        self.self_attn = Qwen3OmniThinkerAttention(config, layer_idx=layer_idx)
         self.mlp = Qwen3OmniMoeBlock(config, layer_idx)
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata=None):
@@ -622,6 +699,10 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
         )
 
         layers = self.layers
+        fp8_kw = {}
+        if attn0.kv_fp8:  # unit scales (see KV FP8 note at Qwen3OmniThinkerAttention)
+            one = torch.ones((1, 1), dtype=torch.float32, device=hidden_states.device)
+            fp8_kw = {"fp8_packed": attn0.fp8_packed, "k_scale": one, "v_scale": one}
         per_layer = {
             "ln1_gamma": [li.input_layernorm.weight.view(1, H) for li in layers],
             "W_qkv": [li.self_attn.qkv_proj_weight for li in layers],
@@ -660,6 +741,7 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
             ar_mode=2,
             prefetch=1,
             src_tag=KERNEL_SRC_TAG,
+            **fp8_kw,
             **layer_kwargs(per_layer),
         )
         hidden_states = self.norm(out.view(T, H))
@@ -903,7 +985,8 @@ class NeuronQwen3OmniThinkerForCausalLM(
             "Qwen3-Omni thinker: FP8 routed experts (%.1fs)", __import__("time").time() - t0
         )
         self.language_model.prepare_decode_megakernel()
-        self.language_model.prepare_capture_buffer(device)
+        if _speech_enabled():  # the capture buffer only feeds the talker
+            self.language_model.prepare_capture_buffer(device)
         if self.audio_tower is not None:
             # thinker.audio_tower.* (encoder TP group, CPU-side then moved by the runner)
             self.audio_tower.load_weights(checkpoint_path, device="cpu", cpu_mode=True)

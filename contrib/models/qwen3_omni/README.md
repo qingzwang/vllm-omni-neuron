@@ -128,6 +128,24 @@ Two chips (`trn2.48xlarge`, `qwen3_omni_neuron_split.yaml`), 15 minutes per conc
 | 12 | 157 ms | 22.5 ms | 395 ms | 9.7 s | 0.68 / 0.80 | 0.80 |
 | 16 | 155 ms | 23.5 ms | 406 ms | 10.9 s | 0.75 / 0.96 | 1.02 |
 
+### 32k context and thinker-only configs
+
+| Config | What it serves |
+|---|---|
+| `qwen3_omni_neuron_32k.yaml` | One chip, text + speech output, `max_model_len` 32768, up to 4 concurrent requests (chunked talker prefill for long prompts) |
+| `qwen3_omni_neuron_thinker_32k.yaml` | One chip, text output only (talker disabled), 32768 context, bf16 KV cache, up to 8 concurrent requests |
+| `qwen3_omni_neuron_thinker_32k_fp8kv.yaml` | Same with an FP8 (e4m3) KV cache, up to 16 concurrent requests |
+
+The scheduler reserves a full `max_model_len` of KV cache per sequence, so concurrency is bounded
+by the KV pool; a bf16 pool for 16 x 32768 tokens does not fit next to the weights on one chip.
+
+Audio + text input, text output with `qwen3_omni_neuron_thinker_32k_fp8kv.yaml` (one chip,
+16 concurrent requests, prompts of 6k-10k tokens with one 16 kHz clip each, 600 output tokens):
+284 output tok/s, 3785 input tok/s, TTFT P50 / P90 6.4 / 11.0 s, TPOT P50 / P90 45.8 / 53.6 ms.
+
+Method, all concurrency levels and the FP8 KV accuracy checks:
+[benchmarks/audio_thinker/REPORT_zh.md](benchmarks/audio_thinker/REPORT_zh.md) (Chinese).
+
 ## Example Checkpoints
 
 - <https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct>
