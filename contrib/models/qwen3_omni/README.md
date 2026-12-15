@@ -84,19 +84,12 @@ Use `NEURON_VISIBLE_DEVICES`, not `NEURON_RT_VISIBLE_CORES`, to keep the two eng
 several deployments on one host, give each its own cores, speech server `--port` and
 `--dist-port`, and change `remote:` in a copy of the config to match.
 
-### Options (environment variables)
+### Options
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `QWEN3_OMNI_FP8` | `1` | FP8 routed experts (`0` = bf16) |
-| `QWEN3_OMNI_MOE_CTE_IMPL` | `w8m` | FP8 prefill MoE: `w8m` = `moe_prefill_w8m` (slot mapping in the kernel), `w8` = same kernel with nkilib `build_blockwise_mapping`, `shard_on_i_hybrid` / `shard_on_i` = nkilib `moe_cte` |
-| `QWEN3_OMNI_MOE_W8_STATIC` | `32` (`16` for 128-token prompts) | prefill MoE blocks that are unrolled; the rest run in a dynamic loop |
-| `QWEN3_OMNI_MK_MOE` | `3` | decode MoE kernel: `3` = `ep_moe_v3`, `2` = `ep_moe_v2` (HBM data flow) |
-| `QWEN3_OMNI_MK_SBUF` | `1` | SBUF-resident decode data flow (needs `QWEN3_OMNI_MK_MOE=3`) |
-| `QWEN3_OMNI_MK_PREFETCH` | `1` | prefetch the next layer's attention weights |
-| `QWEN3_OMNI_FIRST_CHUNK` | `2` | first audio chunk in codec frames (80 ms each). vLLM-Omni's GPU deploy config uses 4, which adds 40-210 ms to the first-audio latency here |
-| `QWEN3_OMNI_AUDIO_CLIPS_PER_STEP` | `4` | audio clips that can share one encoder step (one block of slack is reserved per clip) |
-| `QWEN3_OMNI_DECODE_MEGAKERNEL` | `1` | `0` = per-layer decode path |
+There are no tuning switches: the code runs the fastest measured configuration (FP8 W8A16
+routed experts, `moe_prefill.py` for prefill, the decode megakernel, a 2-frame first audio
+chunk). The deployment is chosen by the config file: `qwen3_omni_neuron.yaml` (one chip, up to 4
+concurrent requests) or `qwen3_omni_neuron_split.yaml` (two chips, up to 16).
 
 ## Compatibility Matrix
 

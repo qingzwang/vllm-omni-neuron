@@ -227,7 +227,8 @@ Prefill plus one token, in ms, by prompt length (thinker TP4 / EP4):
 The `moe_prefill_w8` / `w8m` rows were measured before accumulation was changed to round once
 (f32 into the DMA add); that change adds about 1 ms per prefill.
 
-`QWEN3_OMNI_MOE_CTE_IMPL` selects any of these: `w8m`, `w8`, `shard_on_i_hybrid` or `shard_on_i`.
+Only `moe_prefill_w8m` is kept in the code; the other rows are from earlier revisions (the nkilib
+paths are in git history before this file was added).
 
 ### Accuracy
 
@@ -239,15 +240,20 @@ PSUM accumulation. Only the order of the arithmetic differs. The new kernel was 
 - **Integration test against Hugging Face transformers (bf16, CPU, greedy).** It passes 7/7:
   identical answers to the text prompts and to the spoken question, and batch invariance.
 - **Greedy text on 100 test-set conversations against the same server with bf16 experts**
-  (`QWEN3_OMNI_FP8=0`):
+  (an option of earlier revisions, `QWEN3_OMNI_FP8=0`):
 
 | Prefill MoE | Identical answers | Answers that differ from the first character | Median common prefix (characters) |
 |---|---|---|---|
 | nkilib `shard_on_i_hybrid` | 8% | 9 | 20 |
-| `moe_prefill_w8` | 15% | 11 | 24 |
-| `moe_prefill_w8m` | 15% | 11 | 24 |
+| `moe_prefill_w8`, bf16 rounding before the accumulation | 15% | 11 | 24 |
+| `moe_prefill_w8m`, bf16 rounding before the accumulation | 15% | 11 | 24 |
+| `moe_prefill_w8m`, f32 accumulation (current code) | 9% | 11 | 21 |
 
-Both FP8 paths diverge from bf16 early on these long multi-turn prompts. That divergence comes
-from the FP8 quantization itself, since greedy decoding flips at near-tie tokens. The new kernel
-is at least as close to bf16 as nkilib's. `w8` and `w8m` produce identical text on all 100
-conversations.
+All FP8 paths diverge from bf16 early on these long multi-turn prompts. That divergence comes
+from the FP8 quantization itself, since greedy decoding flips at near-tie tokens, so these
+agreement rates (8-15%) do not rank the kernels: against the bf16-rounding `w8m` as the
+reference, the current code and nkilib's hybrid kernel agree on 15% and 14%. The per-layer
+error above and the integration test are the accuracy checks; with bf16 rounding before the
+accumulation one greedy integration-test answer differed from Hugging Face's, with f32 none do.
+`w8` and `w8m` produce identical text on all 100 conversations, and the current code produces
+identical text to the revision before its option switches were removed.

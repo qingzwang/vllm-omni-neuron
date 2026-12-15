@@ -961,7 +961,7 @@ class Qwen3OmniSpeechRuntime:
                     code_b.register_buffer(nm, getattr(self.code, nm), persistent=False)
             self.frame_c[b] = comp(_FrameGraph(code_b, self.step))
         # Whole-prompt talker prefill (context encoding) for prompts <= CTE_BUCKETS[-1] rows.
-        self.use_cte = os.environ.get("QWEN3_OMNI_TALKER_CTE", "1") != "0"
+        self.use_cte = True
         self.cte_c = comp(
             _TalkerPrefill(
                 self.talker,
@@ -1458,10 +1458,10 @@ class SpeechStreamer:
     """
 
     # first audio chunk in codec frames (80 ms each); vllm-omni's GPU deploy config uses 4
-    FIRST_CHUNK = int(os.environ.get("QWEN3_OMNI_FIRST_CHUNK", "2"))
+    FIRST_CHUNK = 2
     # later chunks: CHUNK new frames + LEFT frames of left context per code2wav call; 23 + 25
     # fills the 48-frame bucket (vLLM-Omni's GPU config streams 25 + 25)
-    CHUNK = int(os.environ.get("QWEN3_OMNI_CHUNK", "23"))
+    CHUNK = 23
     LEFT = 25
 
     def __init__(self, rt: "Qwen3OmniSpeechRuntime", thinker_eos: int):

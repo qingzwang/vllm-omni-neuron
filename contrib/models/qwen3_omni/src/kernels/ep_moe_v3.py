@@ -25,8 +25,6 @@ the intermediate dim are as in v2 (see ep_moe_v2).
 
 from __future__ import annotations
 
-import os as _os
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -41,10 +39,10 @@ FMAX = 512  # fp32 PSUM free size per bank
 KG = 4  # k-tiles per gate_up DMA (fewer, larger descriptors; 8 / 16 measured no better)
 NB_FP8 = 4  # fp8 weight buffers in flight (bf16: 2, SBUF-bound)
 
-# FP8 SwiGLU tail rebalanced off DVE (default): silu on ACT, the token coefficient folded into
-# the u product, the u scale applied after the transpose (per partition in [Ic, T]), and a
-# 3-stage slot pipeline gate_up(u) / act(u - 1) / down(u - 2). 0 = the plain path (as bf16).
-FAST = _os.environ.get("QWEN3_OMNI_MOE_FAST", "1") == "1"
+# FP8 SwiGLU tail rebalanced off DVE: silu on ACT, the token coefficient folded into the u
+# product, the u scale applied after the transpose (per partition in [Ic, T]), and a 3-stage
+# slot pipeline gate_up(u) / act(u - 1) / down(u - 2). bf16 weights take the plain path.
+FAST = True
 
 
 def _chunks(n: int, w: int = FMAX):
@@ -550,13 +548,7 @@ def ep_moe_v3_body(
         NB = NB_FP8 if fp8 else 2  # SBUF: NB * (2 * H * Ic + MT * H) * dtype bytes per partition
         MT = len(_i_tiles(Ic))
         fast = FAST and fp8 and Ic % P == 0
-        S = (
-            static_slots
-            if static_slots is not None
-            else int(
-                _os.environ.get(f"QWEN3_OMNI_MOE_SLOTS_T{T}", {1: 3, 8: 24, 16: 32}.get(T, 12))
-            )
-        )
+        S = static_slots if static_slots is not None else {1: 3, 8: 24, 16: 32}.get(T, 12)
         S = max(1, min(S, E))
         assert not att or J % KG == 0, f"attention layout needs KG={KG} | J={J}"
         W = E + 1

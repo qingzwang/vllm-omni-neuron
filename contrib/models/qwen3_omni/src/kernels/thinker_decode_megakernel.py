@@ -646,7 +646,7 @@ _STATIC_PARAMS = (
 
 
 def kernel_src_tag() -> int:
-    """CRC of this kernel package's sources and its module-level QWEN3_OMNI_MOE_* switches.
+    """CRC of this kernel package's sources.
 
     Pass it as ``src_tag``: libtorch_neuronx_lite caches compiled graphs (AOTAutograd +
     native NEFF key index) on the FX graph, where an NKI kernel is only a function name, so
@@ -658,8 +658,6 @@ def kernel_src_tag() -> int:
     for f in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "*.py"))):
         with open(f, "rb") as fh:
             crc = zlib.crc32(fh.read(), crc)
-    for k in sorted(k for k in os.environ if k.startswith("QWEN3_OMNI_MOE_")):
-        crc = zlib.crc32(f"{k}={os.environ[k]}".encode(), crc)
     return crc & 0x7FFFFFFF
 
 

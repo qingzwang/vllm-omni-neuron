@@ -10,29 +10,20 @@ Parallelism on one trn2 chip (4 logical cores, LNC=2):
   * MoE: EP4 (32 local experts per rank, full I=768), router replicated
   * LM head: vocab-sharded column-parallel + on-device sampling
 
-Prefill runs layer by layer. Decode runs all 48 layers in one fused NKI
-megakernel (``kernels/qwen3_omni/thinker_decode_megakernel.py``) with in-kernel
-TP/EP all-reduces; ``QWEN3_OMNI_DECODE_MEGAKERNEL=0`` selects the per-layer
-decode path instead.
+Prefill runs layer by layer (routed experts: ``kernels/moe_prefill.py``). Decode runs all
+48 layers in one fused NKI megakernel (``kernels/thinker_decode_megakernel.py``) with
+in-kernel TP/EP all-reduces.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 
-import nki.language as nl
 import torch
 import torch.nn as nn
-from nkilib.core.utils.common_types import (
-    ActFnType,
-    ExpertAffinityScaleMode,
-    RouterActFnType,
-)
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm_neuron import functional as NF
-from vllm_neuron.functional.moe.moe_cte import MoECTEImplementation
 from vllm_neuron.model.interfaces import (
     SupportsEncoderBudget,
     SupportsEncoderCacheLayout,
@@ -62,17 +53,9 @@ from .config import Qwen3OmniThinkerConfig, Qwen3OmniThinkerTextConfig
 
 logger = logging.getLogger(__name__)
 
-# Decode megakernel configuration (defaults = the measured best, see the package README):
-#   QWEN3_OMNI_FP8=1            FP8 e4m3 routed experts, per-channel scales (W8A16), prefill + decode
-#   QWEN3_OMNI_MK_MOE=3         MoE v3 (activation-stationary, column-tiled); 2 = v2
-#   QWEN3_OMNI_MK_SBUF=1        SBUF-resident residual stream (v3 only), all-gather reductions
-#   QWEN3_OMNI_MK_PREFETCH=1    prefetch the next layer's attention weights (SBUF flow)
-# Prefill MoE (FP8): QWEN3_OMNI_MOE_CTE_IMPL=w8m (default; kernels/moe_prefill.py, slot mapping
-# built in-kernel) | w8 (same kernel, nkilib build_blockwise_mapping) | shard_on_i_hybrid |
-# shard_on_i (nkilib). QWEN3_OMNI_MOE_W8_STATIC: unrolled blocks (default 16 at T <= 128, else 32).
-_MK_MOE = int(os.environ.get("QWEN3_OMNI_MK_MOE", "3"))
-_MK_SBUF = int(os.environ.get("QWEN3_OMNI_MK_SBUF", "1" if _MK_MOE == 3 else "0"))
-_MK_PREFETCH = int(os.environ.get("QWEN3_OMNI_MK_PREFETCH", "1"))
+# Routed experts are FP8 e4m3 with per-output-channel scales (W8A16), quantized at load. Prefill
+# MoE: kernels/moe_prefill.py; decode: the whole-model megakernel (thinker_decode_megakernel.py,
+# ep_moe_v3 experts, SBUF-resident residual stream, next-layer weight prefetch).
 
 HF_THINKER_PREFIX = "thinker.model"
 
@@ -181,7 +164,6 @@ class Qwen3OmniMoeBlock(nn.Module):
         self.rms_norm_eps = config.rms_norm_eps
         self.num_local_experts = self.total_num_experts // self.ep_degree
         self.intermediate_size_per_rank = config.moe_intermediate_size // self.tp_degree
-        self.block_size = int(os.environ.get("QWEN3_OMNI_MOE_BLOCK", "256"))
 
         self.post_attention_layernorm = Qwen3VLTextRMSNorm(
             config.hidden_size, config.rms_norm_eps, self.dtype
@@ -238,12 +220,11 @@ class Qwen3OmniMoeBlock(nn.Module):
 
     # -- FP8 experts -----------------------------------------------------------
 
-    fp8 = False
     FP8_MAX = 240.0  # trn2 float8_e4m3 range (the bytes are stored as torch float8_e4m3fn)
 
     def quantize_experts_fp8(self) -> None:
-        """Per-output-channel FP8 e4m3 routed experts, used by both prefill (moe_cte
-        shard_on_block scales [E, 1, 2I] / [E, 1, H]) and the decode megakernel.
+        """Per-output-channel FP8 e4m3 routed experts, used by both the prefill
+        MoE kernel (scales [EL, 1, 2I] / [EL, 1, H]) and the decode megakernel.
         Quantized on the host (eager strided ops are not supported on the device)."""
         dev = self.gate_up_proj_weight.device
         gu = self.gate_up_proj_weight.detach().cpu().float()  # [EL, H, 2I]
@@ -257,7 +238,6 @@ class Qwen3OmniMoeBlock(nn.Module):
         self.down_proj_weight = nn.Parameter(q_dn.to(dev), requires_grad=False)
         self.register_buffer("gate_up_scale", s_gu.contiguous().to(dev), persistent=False)
         self.register_buffer("down_scale", s_dn.contiguous().to(dev), persistent=False)
-        self.fp8 = True
 
     def _prefill_moe_w8m(self, hidden_states, expert_affinities, padding_mask):
         """FP8 prefill MoE with the slot mapping built in-kernel (moe_prefill_w8m): only the
@@ -296,8 +276,9 @@ class Qwen3OmniMoeBlock(nn.Module):
         )  # list row
         tab = torch.stack([e_b, off], dim=1).to(torch.int32)
         n_real = cum[EL - 1 : EL].to(torch.int32)
-        S = int(os.environ.get("QWEN3_OMNI_MOE_W8_STATIC", "16" if T <= 128 else "32"))
-        S = min(S - S % 2, N)
+        # unrolled blocks (the next block's weights load during the current one); the rest run
+        # in a dynamic loop. 1.4k tokens: 32 -> 118 ms vs 16 -> 130; 100 tokens: 16 is best
+        S = min(16 if T <= 128 else 32, N)
         # both cores MUST run the same number of tail iterations (else the collectives hang)
         nt = ((n_real - S + 1) // 2).clamp(min=0)
         tail = torch.cat([nt, nt]).reshape(1, 2).to(torch.int32)
@@ -314,63 +295,6 @@ class Qwen3OmniMoeBlock(nn.Module):
             src_tag=KERNEL_SRC_TAG,
         )
         return out[:T].to(hidden_states.dtype)
-
-    def _prefill_moe_w8(
-        self, hidden_states, aff_masked, token_position_to_id, block_to_expert, conditions
-    ):
-        """Local experts of the prefill on kernels/moe_prefill (FP8 weights fed to the PE,
-        128-token blocks split across the two cores): ~3x faster than shard_on_i_hybrid."""
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-        from vllm_neuron.utils.hardware_config import get_logical_nc_config
-
-        from .kernels.moe_prefill import moe_prefill_w8
-        from .kernels.thinker_decode_megakernel import KERNEL_SRC_TAG
-
-        B, EL = 128, self.num_local_experts
-        T, H = hidden_states.shape
-        tok = token_position_to_id.reshape(-1).to(torch.int32)
-        cond = conditions.reshape(-1).to(torch.int32)
-        b2e = block_to_expert.reshape(-1).to(torch.int32)
-        N = tok.shape[0] // B
-        if N % 2:  # blocks are processed in pairs (core 0 | core 1)
-            tok = torch.nn.functional.pad(tok, (0, B), value=-1)
-            cond = torch.nn.functional.pad(cond, (0, 1), value=0)
-            b2e = torch.nn.functional.pad(b2e, (0, 1), value=0)
-            N += 1
-        # empty blocks get the out-of-range expert EL: their weight loads are skipped
-        b2e = torch.where(cond > 0, b2e, torch.full_like(b2e, EL))
-        slot_e = b2e.reshape(N, 1).expand(N, B).reshape(-1)
-        real = tok >= 0
-        idx = tok.clamp(min=0) * EL + slot_e.clamp(max=EL - 1)
-        aff = aff_masked.reshape(-1)[idx.to(torch.int64)].to(torch.float32)
-        aff = torch.where(real, aff, torch.zeros_like(aff))
-        # unrolled blocks: an empty one costs its compute (~19 us), a tail block ~8 us extra.
-        # Long prompts hit all 32 local experts; 1.4k tokens: S=32 132 ms vs S=16 144 ms,
-        # 100 tokens (128 bucket): S=16 48 ms vs S=32 57 ms
-        S = int(os.environ.get("QWEN3_OMNI_MOE_W8_STATIC", "16" if T <= 128 else "32"))
-        S = min(S - S % 2, N)
-        n_real = cond.sum().reshape(1)
-        # the same trip count on both cores (a fori_loop with different counts on the two cores
-        # of an LNC=2 kernel hangs); core 1's extra block, if any, is an empty one
-        nt = ((n_real - S + 1) // 2).clamp(min=0)
-        tail = torch.cat([nt, nt]).reshape(1, 2)
-        out = wrap_nki(moe_prefill_w8)[get_logical_nc_config()](
-            hidden=hidden_states.to(torch.bfloat16).contiguous(),
-            aff_blk=aff.reshape(N, B).contiguous(),
-            gate_up=self.gate_up_proj_weight,
-            down=self.down_proj_weight,
-            gu_scale=self.gate_up_scale,
-            d_scale=self.down_scale,
-            tok_ids=tok.reshape(N, B).contiguous(),
-            blk_exp=b2e.reshape(N, 1).contiguous(),
-            tail_cnt=tail.to(torch.int32).contiguous(),
-            block_size=B,
-            static_blocks=S,
-            src_tag=KERNEL_SRC_TAG,
-        )
-        return out[:T].to(
-            hidden_states.dtype
-        )  # rows [0, T): the two cores' partials summed in-kernel
 
     # -- helpers --------------------------------------------------------------
 
@@ -389,42 +313,9 @@ class Qwen3OmniMoeBlock(nn.Module):
 
     # -- forward --------------------------------------------------------------
 
-    def forward(
-        self, hidden_states: torch.Tensor, positions: torch.Tensor, is_decode: bool
-    ) -> torch.Tensor:
-        hidden_states = hidden_states.to(self.dtype)
-        if is_decode:
-            return self.forward_decode(hidden_states)
-        return self.forward_prefill(hidden_states, positions)
-
-    def forward_decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Fused RMSNorm + router top-k + experts (all-expert over local experts
-        under EP), then all-reduce across the EP/TP group."""
-        use_all_experts = self.ep_degree > 1
-        out = NF.moe_block_tkg(
-            inp=hidden_states.unsqueeze(0),
-            gamma=self.post_attention_layernorm.weight.unsqueeze(0).to(torch.float32),
-            router_weights=self.router_weight.T,
-            expert_gate_up_weights=self._gate_up_4d(),
-            expert_down_weights=self.down_proj_weight,
-            rank_id=self._ep_rank_tensor() if use_all_experts else None,
-            top_k=self.top_k,
-            eps=self.rms_norm_eps,
-            router_act_fn=RouterActFnType.SOFTMAX,
-            router_pre_norm=True,
-            norm_topk_prob=self.norm_topk_prob,
-            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-            hidden_act_fn=ActFnType.SiLU,
-            router_mm_dtype=nl.bfloat16,
-            is_all_expert=use_all_experts,
-            skip_router_logits=True,
-        )
-        if isinstance(out, (tuple, list)):
-            out = out[0]
-        out = out.reshape(hidden_states.shape)
-        if self.moe_group.world_size > 1:
-            out = self.moe_group.all_reduce(out)
-        return out
+    def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        # decode steps run in the megakernel (Qwen3OmniThinkerTextModel.forward)
+        return self.forward_prefill(hidden_states.to(self.dtype), positions)
 
     def forward_prefill(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """SP input -> router -> all-gather -> blockwise MoE (local experts) ->
@@ -459,78 +350,7 @@ class Qwen3OmniMoeBlock(nn.Module):
                 expert_affinities, local_expert_indices
             )
 
-        impl_name = os.environ.get("QWEN3_OMNI_MOE_CTE_IMPL") or (
-            "w8m" if self.fp8 else "shard_on_block"
-        )
-        if impl_name == "w8m":
-            output = self._prefill_moe_w8m(hidden_states, expert_affinities, padding_mask)
-            if self.moe_group.world_size > 1:
-                output = self.moe_group.reduce_scatter(output, dim=0)
-            return output
-        w8 = impl_name == "w8"
-        (
-            expert_affinities_masked,
-            token_position_to_id,
-            block_to_expert,
-            conditions,
-        ) = NF.build_blockwise_mapping(
-            expert_affinities=expert_affinities,
-            num_local_experts=self.num_local_experts,
-            num_experts_per_token=self.top_k,
-            block_size=128 if w8 else self.block_size,
-            moe_group=self.ep_tp_group,
-            tp_degree=self.tp_degree,
-            padding_mask=padding_mask,
-        )
-        # nkilib bwmm_shard_on_block accepts FP8 scales but ignores them (placeholder in
-        # 0.32), so FP8 prefill uses shard_on_i, which implements per-channel W8A16.
-        # shard_on_i_hybrid: a static loop over the first blocks, then a dynamic loop that
-        # stops at the last real block, so the worst-case padding blocks (~2/3 of N at
-        # 2048 tokens) cost nothing: 1.4k-token prefill 296 -> 190 ms on trn2.
-        if w8:
-            output = self._prefill_moe_w8(
-                hidden_states,
-                expert_affinities_masked,
-                token_position_to_id,
-                block_to_expert,
-                conditions,
-            )
-            if self.moe_group.world_size > 1:
-                output = self.moe_group.reduce_scatter(output, dim=0)
-            return output
-        hybrid = impl_name == "shard_on_i_hybrid"
-        extra = {}
-        if hybrid:
-            # The hybrid kernel runs num_static_block blocks unconditionally, then a dynamic
-            # loop up to sum(conditions): real blocks are contiguous at the front (per-expert
-            # cumsum layout), so worst-case padding blocks cost nothing. conditions needs a
-            # trailing 0.
-            conditions = torch.nn.functional.pad(conditions.to(torch.int32), (0, 1), value=0)
-            # static blocks = frac x the balanced per-rank block count of this bucket
-            frac = float(os.environ.get("QWEN3_OMNI_MOE_STATIC_FRAC", "0.5"))
-            n_tok = hidden_states.shape[0]
-            extra["num_static_block"] = int(
-                frac * n_tok * self.top_k / (max(self.ep_degree, 1) * self.block_size)
-            )
-        output = NF.moe_cte(
-            implementation=getattr(MoECTEImplementation, impl_name),
-            conditions=conditions,
-            **extra,
-            hidden_states=hidden_states,
-            expert_affinities_masked=expert_affinities_masked,
-            gate_up_proj_weight=self._gate_up_4d(),
-            down_proj_weight=self.down_proj_weight,
-            gate_up_proj_scale=self.gate_up_scale if self.fp8 else None,
-            down_proj_scale=self.down_scale if self.fp8 else None,
-            activation_function=ActFnType.SiLU,
-            block_size=self.block_size,
-            token_position_to_id=token_position_to_id.to(dtype=torch.int32),
-            block_to_expert=block_to_expert.to(dtype=torch.int32),
-            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-            skip_token=True,
-            is_tensor_update_accumulating=True,
-            compute_dtype=nl.bfloat16,
-        )
+        output = self._prefill_moe_w8m(hidden_states, expert_affinities, padding_mask)
         if self.moe_group.world_size > 1:
             output = self.moe_group.reduce_scatter(output, dim=0)
         return output
@@ -552,8 +372,6 @@ class Qwen3OmniThinkerDecoderLayer(nn.Module):
         self.mlp = Qwen3OmniMoeBlock(config, layer_idx)
 
     def forward(self, hidden_states, positions, position_embeddings, attn_metadata=None):
-        meta = attn_metadata[f"layers.{self.layer_idx}.self_attn"]
-        is_decode = meta["max_query_len"] <= meta["decode_token_threshold"]
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(
@@ -564,7 +382,7 @@ class Qwen3OmniThinkerDecoderLayer(nn.Module):
         )
         hidden_states = residual + hidden_states
         # The MoE block applies post_attention_layernorm itself (fused in decode).
-        hidden_states = hidden_states + self.mlp(hidden_states, positions, is_decode)
+        hidden_states = hidden_states + self.mlp(hidden_states, positions)
         return hidden_states
 
 
@@ -572,13 +390,12 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
     def __init__(self, config: Qwen3OmniThinkerTextConfig):
         super().__init__()
         self._init_backbone_common(config, Qwen3OmniThinkerDecoderLayer)
-        self.use_decode_megakernel = os.environ.get("QWEN3_OMNI_DECODE_MEGAKERNEL", "1") != "0"
         # Talker input: hidden state after this many layers (0 = not needed).
         self.aux_hidden_layer = 0
         # Prefill capture of the input of layer ``capture_layer`` (the talker's
         # accept_hidden_layer) for every prompt position, kept on device so the
-        # co-located speech runtime can read the multimodal rows. 0 disables.
-        self.capture_layer = int(os.environ.get("QWEN3_OMNI_CAPTURE_LAYER", "24"))
+        # speech runtime can read the multimodal rows.
+        self.capture_layer = 24
         self.capture_rows = 0
 
     def prepare_capture_buffer(self, device) -> None:
@@ -589,25 +406,21 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
         last row absorbs padding writes. The worker maps a request's prompt positions
         to slots through its block table.
         """
-        if not self.capture_layer:
-            return
         from vllm.config import get_current_vllm_config
 
-        n = int(os.environ.get("QWEN3_OMNI_CAPTURE_ROWS", "0"))
-        if not n:
-            try:
-                vc = get_current_vllm_config()
-                bs = int(vc.cache_config.block_size)
-                nb = vc.cache_config.num_gpu_blocks_override
-                if nb:
-                    n = int(nb) * bs
-                else:
-                    n = (
-                        int(vc.model_config.max_model_len) * int(vc.scheduler_config.max_num_seqs)
-                        + 64 * bs
-                    )
-            except Exception:  # noqa: BLE001
-                n = 8192
+        try:
+            vc = get_current_vllm_config()
+            bs = int(vc.cache_config.block_size)
+            nb = vc.cache_config.num_gpu_blocks_override
+            if nb:
+                n = int(nb) * bs
+            else:
+                n = (
+                    int(vc.model_config.max_model_len) * int(vc.scheduler_config.max_num_seqs)
+                    + 64 * bs
+                )
+        except Exception:  # noqa: BLE001
+            n = 8192
         self.capture_rows = n
         # Padding tokens each get their own scratch row past the slot rows: writes that all
         # hit one scratch row serialize (measured ~0.3 ms per padded token in a 2048 bucket).
@@ -735,7 +548,7 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
     ):
         meta = attn_metadata["layers.0.self_attn"]
         is_prefill = meta["max_query_len"] > meta["decode_token_threshold"]
-        if is_prefill and self.capture_layer and hasattr(self, "aux_hidden_buf"):
+        if is_prefill and hasattr(self, "aux_hidden_buf"):
             return self._forward_prefill_capture(
                 input_ids,
                 positions,
@@ -745,7 +558,7 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
                 encoder_embedding_buffer,
                 encoder_slot_mapping,
             )
-        if is_prefill or not self.use_decode_megakernel:
+        if is_prefill:
             return super().forward(
                 input_ids,
                 positions,
@@ -822,13 +635,12 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
             "K_cache": [li.self_attn.k_cache for li in layers],
             "V_cache": [li.self_attn.v_cache for li in layers],
         }
-        if getattr(layers[0].mlp, "fp8", False):
-            per_layer["expert_gate_up_scale"] = [
-                li.mlp.gate_up_scale.view(li.mlp.num_local_experts, 2, -1) for li in layers
-            ]
-            per_layer["expert_down_scale"] = [
-                li.mlp.down_scale.view(li.mlp.num_local_experts, -1) for li in layers
-            ]
+        per_layer["expert_gate_up_scale"] = [
+            li.mlp.gate_up_scale.view(li.mlp.num_local_experts, 2, -1) for li in layers
+        ]
+        per_layer["expert_down_scale"] = [
+            li.mlp.down_scale.view(li.mlp.num_local_experts, -1) for li in layers
+        ]
         out, aux = wrap_nki(qwen3_omni_thinker_decode)[get_logical_nc_config()](
             X=hidden_states.to(self.config.torch_dtype).view(B, S, H),
             cos=cos_k,
@@ -843,10 +655,10 @@ class Qwen3OmniThinkerTextModel(Qwen3VLTextBackboneForwardMixin, nn.Module):
             softmax_scale=float(attn0.scaling),
             top_k=int(mlp0.top_k),
             aux_layer=int(self.aux_hidden_layer),
-            moe_impl=_MK_MOE,
-            sbuf_flow=_MK_SBUF,
+            moe_impl=3,
+            sbuf_flow=1,
             ar_mode=2,
-            prefetch=_MK_PREFETCH,
+            prefetch=1,
             src_tag=KERNEL_SRC_TAG,
             **layer_kwargs(per_layer),
         )
@@ -991,7 +803,7 @@ class NeuronQwen3OmniThinkerForCausalLM(
         per_block = get_max_real_tokens_per_block(
             hf_config, encoder_neuron_config.encoder_attention_block_size
         )
-        reserve = int(os.environ.get("QWEN3_OMNI_AUDIO_CLIPS_PER_STEP", "4"))
+        reserve = 4
         max_blocks = max(encoder_neuron_config.num_encoder_input_buckets)
         if max_blocks <= reserve:
             logger.warning(
@@ -1084,13 +896,12 @@ class NeuronQwen3OmniThinkerForCausalLM(
         ]
         if missing:
             raise RuntimeError(f"Qwen3-Omni thinker: unloaded parameters {missing[:8]}")
-        if os.environ.get("QWEN3_OMNI_FP8", "1") == "1":
-            t0 = __import__("time").time()
-            for layer in self.language_model.layers:
-                layer.mlp.quantize_experts_fp8()
-            logger.info(
-                "Qwen3-Omni thinker: FP8 routed experts (%.1fs)", __import__("time").time() - t0
-            )
+        t0 = __import__("time").time()
+        for layer in self.language_model.layers:
+            layer.mlp.quantize_experts_fp8()
+        logger.info(
+            "Qwen3-Omni thinker: FP8 routed experts (%.1fs)", __import__("time").time() - t0
+        )
         self.language_model.prepare_decode_megakernel()
         self.language_model.prepare_capture_buffer(device)
         if self.audio_tower is not None:

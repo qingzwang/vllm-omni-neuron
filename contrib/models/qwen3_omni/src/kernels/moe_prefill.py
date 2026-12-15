@@ -6,8 +6,8 @@ bf16 on DVE/Pool and splits each block's intermediate dim across the two cores, 
 reduces the halves: at Qwen3-Omni sizes (32 local experts, ~90 tokens per expert at 1.4k
 tokens) it runs ~60 us per 256-token block, DVE/Pool-bound. Here:
 
-* 128-token blocks (``build_blockwise_mapping`` with block_size=128): half the padding of the
-  256-token minimum of shard_on_I, since an expert gets ~90 tokens;
+* 128-token blocks: half the padding of the 256-token minimum of shard_on_I, since an expert
+  gets ~90 tokens;
 * W8A16: the FP8 weights are the moving operand of the matmuls against bf16 token tiles (no
   weight upcast); the per-channel scales are applied when PSUM is evicted;
 * blocks alternate between the two cores (block b on core b % 2); each core accumulates into
@@ -17,20 +17,17 @@ tokens) it runs ~60 us per 256-token block, DVE/Pool-bound. Here:
 * ``static_blocks`` blocks are unrolled (weights of the next block load during the current
   one); blocks past that run in a dynamic tail loop (``tail_cnt`` iterations per core).
 
-Two entry points: ``moe_prefill_w8m`` builds the slot mapping in-kernel (GpSimd
-nonzero_with_count; default), ``moe_prefill_w8`` takes nkilib ``build_blockwise_mapping``'s.
+* the token -> expert slot mapping is built in the kernel (GpSimd nonzero_with_count) instead
+  of nkilib ``build_blockwise_mapping``.
 
-Inputs of moe_prefill_w8:
-
-(EL local experts, N blocks of B = 128 token slots, N even)
+Inputs of moe_prefill_w8m (EL local experts, N blocks of 128 token slots, N even):
     hidden    [T, H] bf16           post-norm, all-gathered tokens
-    aff_blk   [N, B] f32            routing weight of the token in each slot (0: padding)
+    aff_t     [EL, T] f32           routing weights of the local experts (0: not routed / padding)
     gate_up   [EL, H, 2, I] fp8     gate | up
     down      [EL, I, H] fp8
     gu_scale  [EL, 1, 2 * I] f32    per-output-channel dequant scales
     d_scale   [EL, 1, H] f32
-    tok_ids   [N, B] int32          token of each slot, -1 = padding (skipped)
-    blk_exp   [N, 1] int32          expert of each block; EL = empty block (loads skipped)
+    blk_tab   [N, 2] int32          per block (expert, list row); EL = empty block (loads skipped)
     tail_cnt  [1, 2] int32          dynamic-tail iterations of core 0 / core 1; must be EQUAL
                                     (ceil((n_real - static_blocks) / 2)): different trip counts
                                     on the two cores hang; blocks past n_real are empty (no-ops)
@@ -55,69 +52,54 @@ def _block(
     down,
     gu_scale,
     d_scale,
-    tok2,
-    exp2,
-    aff2,
+    lists,
     out,
     bufs,
     c,
     T,
     row_off: int,
     reg_i=None,
-    lists=None,
 ):
-    """One 128-slot block. Static: slots of block row_off (rows of tok2 = block pairs, column
-    group c). Dynamic: block pair (row_off + reg_i).
-    lists=(tab2, lidx, lflat, aff_flat): in-kernel mapping; tab2 rows = block pairs
-    [e0, off0, e1, off1]; the slots of a block are row off of lidx / lflat [rows, 128]
-    (per-expert compacted token ids / flat indices into aff_flat)."""
+    """One 128-slot block of core c: block pair row_off (static) or row_off + reg_i (dynamic).
+    lists=(tab2, lidx, lflat, aff_flat): tab2 rows = block pairs [e0, off0, e1, off1]; the slots
+    of a block are row off of lidx / lflat [rows, 128] (per-expert compacted token ids / flat
+    indices into aff_flat)."""
     f32, bf = nl.float32, nl.bfloat16
     _, H = hidden.shape
     EL, I, _ = down.shape  # noqa: E741
     KT, MT = H // P, I // P
-    B = P
     oob = nisa.oob_mode.skip
     so = {} if reg_i is None else {"scalar_offset": reg_i, "indirect_dim": 0}
-    base = row_off * 2 * B + c * B
 
     # ---- slot -> token ids / affinities, block -> expert
     # leading count-1 dim = the block-pair stride (what a dynamic scalar_offset steps)
     ids = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
     aff = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
     reg = bufs["reg"]
-    if lists is not None:
-        tab2, lidx, laff, aff_flat = lists
-        eid, offt = bufs["id"], bufs["off"]
-        nisa.dma_copy(
-            dst=eid, src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c, **so)
-        )
-        nisa.dma_copy(
-            dst=offt,
-            src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c + 1, **so),
-        )
-        nisa.register_load(dst=reg, src=eid)
-        roff = bufs["reg_off"]
-        nisa.register_load(dst=roff, src=offt)
-        # the dynamic index is bounds-checked against dim 0: index 128-entry rows
-        lo = {"scalar_offset": roff, "indirect_dim": 0}
-        nisa.dma_copy(dst=ids, src=lidx.ap(pattern=[[P, 1], [1, P], [1, 1]], offset=0, **lo))
-        # laff holds flat indices e * T + t into aff_t: gather the block's 128 weights
-        fi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=fi, src=laff.ap(pattern=[[P, 1], [1, P], [1, 1]], offset=0, **lo))
-        nisa.memset(dst=aff, value=0.0)
-        nisa.dma_copy(
-            dst=aff,
-            src=aff_flat.ap([[1, P], [1, 1]], offset=0, vector_offset=fi, indirect_dim=0),
-            oob_mode=oob,
-        )
-    else:
-        nisa.dma_copy(dst=ids, src=tok2.ap(pattern=[[2 * B, 1], [1, P], [1, 1]], offset=base, **so))
-        eid = bufs["id"]
-        nisa.dma_copy(
-            dst=eid, src=exp2.ap(pattern=[[2, 1], [1, 1], [1, 1]], offset=row_off * 2 + c, **so)
-        )
-        nisa.dma_copy(dst=aff, src=aff2.ap(pattern=[[2 * B, 1], [1, P], [1, 1]], offset=base, **so))
-        nisa.register_load(dst=reg, src=eid)
+    tab2, lidx, laff, aff_flat = lists
+    eid, offt = bufs["id"], bufs["off"]
+    nisa.dma_copy(
+        dst=eid, src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c, **so)
+    )
+    nisa.dma_copy(
+        dst=offt,
+        src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c + 1, **so),
+    )
+    nisa.register_load(dst=reg, src=eid)
+    roff = bufs["reg_off"]
+    nisa.register_load(dst=roff, src=offt)
+    # the dynamic index is bounds-checked against dim 0: index 128-entry rows
+    lo = {"scalar_offset": roff, "indirect_dim": 0}
+    nisa.dma_copy(dst=ids, src=lidx.ap(pattern=[[P, 1], [1, P], [1, 1]], offset=0, **lo))
+    # laff holds flat indices e * T + t into aff_t: gather the block's 128 weights
+    fi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=fi, src=laff.ap(pattern=[[P, 1], [1, P], [1, 1]], offset=0, **lo))
+    nisa.memset(dst=aff, value=0.0)
+    nisa.dma_copy(
+        dst=aff,
+        src=aff_flat.ap([[1, P], [1, 1]], offset=0, vector_offset=fi, indirect_dim=0),
+        oob_mode=oob,
+    )
 
     # ---- expert weights + scales (skipped for the empty-block id EL)
     wg, wd, sg, sd = bufs["g"], bufs["d"], bufs["sg"], bufs["sd"]
@@ -257,33 +239,6 @@ def _block(
 
 
 @nki.jit
-def moe_prefill_w8(
-    hidden,
-    aff_blk,
-    gate_up,
-    down,
-    gu_scale,
-    d_scale,
-    tok_ids,
-    blk_exp,
-    tail_cnt,
-    block_size: int = 128,
-    static_blocks: int = 32,
-    src_tag: int = 0,
-):
-    """Slot mapping from ``build_blockwise_mapping`` (tok_ids / aff_blk / blk_exp)."""
-    N, B = tok_ids.shape
-    assert B == P == block_size, "block_size must be 128"
-    slots = (
-        tok_ids.reshape((N // 2, 2 * B)),
-        blk_exp.reshape((N // 2, 2)),
-        aff_blk.reshape((N // 2, 2 * B)),
-        None,
-    )
-    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks)
-
-
-@nki.jit
 def moe_prefill_w8m(
     hidden,
     aff_t,
@@ -335,28 +290,22 @@ def moe_prefill_w8m(
     nisa.dma_copy(dst=lidx[EL : EL + 1, :], src=pad_i)
     nisa.dma_copy(dst=lflat[EL : EL + 1, :], src=pad_i)
     R = (EL + 1) * T // P
-    slots = (
-        None,
-        None,
-        None,
-        (
-            blk_tab.reshape((N // 2, 4)),
-            lidx.reshape((R, P)),
-            lflat.reshape((R, P)),
-            aff_t.reshape((EL * T, 1)),
-        ),
+    lists = (
+        blk_tab.reshape((N // 2, 4)),
+        lidx.reshape((R, P)),
+        lflat.reshape((R, P)),
+        aff_t.reshape((EL * T, 1)),
     )
-    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks)
+    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks)
 
 
-def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks):
+def _moe_body(hidden, gate_up, down, gu_scale, d_scale, lists, N, tail_cnt, static_blocks):
     T, H = hidden.shape
     EL, I, _ = down.shape  # noqa: E741
-    tok2, exp2, aff2, lists = slots
     assert N % 2 == 0 and static_blocks % 2 == 0
     assert H % FMAX == 0 and (2 * I) % FMAX == 0 and I % P == 0
-    _, n_prgs, c = get_verified_program_sharding_info("moe_prefill_w8", (0, 1), 2)
-    assert n_prgs == 2, "moe_prefill_w8 runs on both cores of an LNC=2 core"
+    _, n_prgs, c = get_verified_program_sharding_info("moe_prefill_w8m", (0, 1), 2)
+    assert n_prgs == 2, "moe_prefill_w8m runs on both cores of an LNC=2 core"
     KT, MT = H // P, I // P
     f32 = nl.float32
 
@@ -394,14 +343,12 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, stat
         down,
         gu_scale.reshape((EL, 2 * I)),
         d_scale.reshape((EL, H)),
-        tok2,
-        exp2,
-        aff2,
+        lists,
         out,
     )
     S2 = min(static_blocks, N) // 2
     for r in range(S2):
-        _block(*args, bufs[r % NB], c, T, row_off=r, lists=lists)
+        _block(*args, bufs[r % NB], c, T, row_off=r)
 
     # dynamic tail: block pairs S2 .. S2 + tail_cnt[c] - 1
     cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -409,7 +356,7 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, stat
     n_tail = nisa.scalar_load(cnt)
 
     def _tail(i):
-        _block(*args, bufs[0], c, T, row_off=S2, reg_i=i, lists=lists)
+        _block(*args, bufs[0], c, T, row_off=S2, reg_i=i)
 
     nl.fori_loop(0, n_tail, _tail)
     # sum the two partials in the DMA engines: core c adds rows [c * T/2, (c + 1) * T/2) of the
