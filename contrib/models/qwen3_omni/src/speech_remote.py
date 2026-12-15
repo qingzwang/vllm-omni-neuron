@@ -232,10 +232,9 @@ def _rank_main(args, rank: int, world: int, dist_port: int) -> None:
     os.environ.setdefault("NEURON_SKIP_EFA_AFFINITY", "1")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     w, vc = _init_worker(args, rank, world, dist_port)
+    from qwen3_omni_neuron.speech import Qwen3OmniSpeechRuntime, SpeechSampling, SpeechStreamer
     from vllm.config import set_current_vllm_config
     from vllm.distributed.parallel_state import get_tp_group
-
-    from qwen3_omni_neuron.speech import Qwen3OmniSpeechRuntime, SpeechSampling, SpeechStreamer
 
     with set_current_vllm_config(vc):
         _serve(args, w, get_tp_group(), Qwen3OmniSpeechRuntime, SpeechSampling, SpeechStreamer)
@@ -453,7 +452,9 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
             ph.update({k: 0.0 for k in ph})
             logger.debug(
                 "code2wav calls (frames: n x ms): %s",
-                ", ".join(f"{k}: {v[0]} x {1000 * v[1] / v[0]:.1f}" for k, v in sorted(c2w_calls.items())),
+                ", ".join(
+                    f"{k}: {v[0]} x {1000 * v[1] / v[0]:.1f}" for k, v in sorted(c2w_calls.items())
+                ),
             )
             c2w_calls.clear()
 

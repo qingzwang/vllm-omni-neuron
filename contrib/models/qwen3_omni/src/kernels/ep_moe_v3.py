@@ -553,7 +553,9 @@ def ep_moe_v3_body(
         S = (
             static_slots
             if static_slots is not None
-            else int(_os.environ.get(f"QWEN3_OMNI_MOE_SLOTS_T{T}", {1: 3, 8: 24, 16: 32}.get(T, 12)))
+            else int(
+                _os.environ.get(f"QWEN3_OMNI_MOE_SLOTS_T{T}", {1: 3, 8: 24, 16: 32}.get(T, 12))
+            )
         )
         S = max(1, min(S, E))
         assert not att or J % KG == 0, f"attention layout needs KG={KG} | J={J}"

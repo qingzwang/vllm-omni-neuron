@@ -284,10 +284,16 @@ class Qwen3OmniMoeBlock(nn.Module):
         N = min(-(-T * min(self.top_k, EL) // B) + EL, T * min(self.top_k, EL))
         N += N % 2
         b = torch.arange(N, device=dev, dtype=torch.float32)
-        e_b = (cum.reshape(1, EL) <= b.reshape(N, 1)).to(torch.float32).sum(dim=1)  # [N] expert, EL = empty
-        onehot = (e_b.reshape(N, 1) == torch.arange(EL, device=dev, dtype=torch.float32).reshape(1, EL))
+        e_b = (
+            (cum.reshape(1, EL) <= b.reshape(N, 1)).to(torch.float32).sum(dim=1)
+        )  # [N] expert, EL = empty
+        onehot = e_b.reshape(N, 1) == torch.arange(EL, device=dev, dtype=torch.float32).reshape(
+            1, EL
+        )
         j_b = b - (onehot.to(torch.float32) * excl.reshape(1, EL)).sum(dim=1)
-        off = torch.where(e_b < EL, e_b * (T // B) + j_b, torch.full_like(e_b, EL * (T // B)))  # list row
+        off = torch.where(
+            e_b < EL, e_b * (T // B) + j_b, torch.full_like(e_b, EL * (T // B))
+        )  # list row
         tab = torch.stack([e_b, off], dim=1).to(torch.int32)
         n_real = cum[EL - 1 : EL].to(torch.int32)
         S = int(os.environ.get("QWEN3_OMNI_MOE_W8_STATIC", "16" if T <= 128 else "32"))
@@ -309,7 +315,9 @@ class Qwen3OmniMoeBlock(nn.Module):
         )
         return out[:T].to(hidden_states.dtype)
 
-    def _prefill_moe_w8(self, hidden_states, aff_masked, token_position_to_id, block_to_expert, conditions):
+    def _prefill_moe_w8(
+        self, hidden_states, aff_masked, token_position_to_id, block_to_expert, conditions
+    ):
         """Local experts of the prefill on kernels/moe_prefill (FP8 weights fed to the PE,
         128-token blocks split across the two cores): ~3x faster than shard_on_i_hybrid."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
@@ -360,7 +368,9 @@ class Qwen3OmniMoeBlock(nn.Module):
             static_blocks=S,
             src_tag=KERNEL_SRC_TAG,
         )
-        return out[:T].to(hidden_states.dtype)  # rows [0, T): the two cores' partials summed in-kernel
+        return out[:T].to(
+            hidden_states.dtype
+        )  # rows [0, T): the two cores' partials summed in-kernel
 
     # -- helpers --------------------------------------------------------------
 
@@ -479,7 +489,11 @@ class Qwen3OmniMoeBlock(nn.Module):
         # 2048 tokens) cost nothing: 1.4k-token prefill 296 -> 190 ms on trn2.
         if w8:
             output = self._prefill_moe_w8(
-                hidden_states, expert_affinities_masked, token_position_to_id, block_to_expert, conditions
+                hidden_states,
+                expert_affinities_masked,
+                token_position_to_id,
+                block_to_expert,
+                conditions,
             )
             if self.moe_group.world_size > 1:
                 output = self.moe_group.reduce_scatter(output, dim=0)

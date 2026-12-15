@@ -215,7 +215,11 @@ class Qwen3OmniSpeechWorker(_base_worker()):
         for rid in audio:
             t = r.t_add.pop(rid, None)
             if t is not None:
-                logger.debug("thinker got first audio %s %.0f ms after add", rid[-8:], 1000 * (time.time() - t))
+                logger.debug(
+                    "thinker got first audio %s %.0f ms after add",
+                    rid[-8:],
+                    1000 * (time.time() - t),
+                )
         for rid in done:
             r.sessions.discard(rid)
         if not audio and not done:
@@ -501,7 +505,8 @@ class Qwen3OmniSpeechScheduler(_base_scheduler()):
         if not self._speech_enabled or not self.waiting or self._held >= self._first_audio_hold:
             return False
         return any(
-            r.request_id in self._speech_reqs and r.num_output_tokens < self._first_audio_tokens
+            r.request_id in self._speech_reqs
+            and r.num_output_tokens < self._first_audio_tokens
             and r.num_output_tokens > 0
             for r in self.running
         )

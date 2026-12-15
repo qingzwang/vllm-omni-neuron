@@ -49,8 +49,23 @@ P = 128
 FMAX = 512  # fp32 PSUM bank width
 
 
-def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs, c, T,
-           row_off: int, reg_i=None, rmw_dma: bool = True, lists=None):
+def _block(
+    hidden,
+    gate_up,
+    down,
+    gu_scale,
+    d_scale,
+    tok2,
+    exp2,
+    aff2,
+    out,
+    bufs,
+    c,
+    T,
+    row_off: int,
+    reg_i=None,
+    lists=None,
+):
     """One 128-slot block. Static: slots of block row_off (rows of tok2 = block pairs, column
     group c). Dynamic: block pair (row_off + reg_i).
     lists=(tab2, lidx, lflat, aff_flat): in-kernel mapping; tab2 rows = block pairs
@@ -58,7 +73,7 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
     (per-expert compacted token ids / flat indices into aff_flat)."""
     f32, bf = nl.float32, nl.bfloat16
     _, H = hidden.shape
-    EL, I, _ = down.shape
+    EL, I, _ = down.shape  # noqa: E741
     KT, MT = H // P, I // P
     B = P
     oob = nisa.oob_mode.skip
@@ -73,9 +88,13 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
     if lists is not None:
         tab2, lidx, laff, aff_flat = lists
         eid, offt = bufs["id"], bufs["off"]
-        nisa.dma_copy(dst=eid, src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c, **so))
-        nisa.dma_copy(dst=offt, src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c + 1,
-                                            **so))
+        nisa.dma_copy(
+            dst=eid, src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c, **so)
+        )
+        nisa.dma_copy(
+            dst=offt,
+            src=tab2.ap(pattern=[[4, 1], [1, 1], [1, 1]], offset=row_off * 4 + 2 * c + 1, **so),
+        )
         nisa.register_load(dst=reg, src=eid)
         roff = bufs["reg_off"]
         nisa.register_load(dst=roff, src=offt)
@@ -86,12 +105,17 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
         fi = nl.ndarray((P, 1), dtype=nl.int32, buffer=nl.sbuf)
         nisa.dma_copy(dst=fi, src=laff.ap(pattern=[[P, 1], [1, P], [1, 1]], offset=0, **lo))
         nisa.memset(dst=aff, value=0.0)
-        nisa.dma_copy(dst=aff, src=aff_flat.ap([[1, P], [1, 1]], offset=0, vector_offset=fi, indirect_dim=0),
-                      oob_mode=oob)
+        nisa.dma_copy(
+            dst=aff,
+            src=aff_flat.ap([[1, P], [1, 1]], offset=0, vector_offset=fi, indirect_dim=0),
+            oob_mode=oob,
+        )
     else:
         nisa.dma_copy(dst=ids, src=tok2.ap(pattern=[[2 * B, 1], [1, P], [1, 1]], offset=base, **so))
         eid = bufs["id"]
-        nisa.dma_copy(dst=eid, src=exp2.ap(pattern=[[2, 1], [1, 1], [1, 1]], offset=row_off * 2 + c, **so))
+        nisa.dma_copy(
+            dst=eid, src=exp2.ap(pattern=[[2, 1], [1, 1], [1, 1]], offset=row_off * 2 + c, **so)
+        )
         nisa.dma_copy(dst=aff, src=aff2.ap(pattern=[[2 * B, 1], [1, P], [1, 1]], offset=base, **so))
         nisa.register_load(dst=reg, src=eid)
 
@@ -102,27 +126,49 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
         k0, nk = kq * (KT // 4), KT // 4
         nisa.dma_copy(
             dst=wg[:, k0 : k0 + nk, :],
-            src=gate_up.ap(pattern=[[GU_E, 1], [2 * I, P], [P * 2 * I, nk], [1, 2 * I]],
-                           offset=k0 * P * 2 * I, scalar_offset=reg, indirect_dim=0),
-            dge_mode=nisa.dge_mode.hwdge, engine=(nisa.engine.sync, nisa.engine.scalar)[kq % 2],
+            src=gate_up.ap(
+                pattern=[[GU_E, 1], [2 * I, P], [P * 2 * I, nk], [1, 2 * I]],
+                offset=k0 * P * 2 * I,
+                scalar_offset=reg,
+                indirect_dim=0,
+            ),
+            dge_mode=nisa.dge_mode.hwdge,
+            engine=(nisa.engine.sync, nisa.engine.scalar)[kq % 2],
             oob_mode=oob,
         )
     nisa.dma_copy(
         dst=wd,
-        src=down.ap(pattern=[[DN_E, 1], [H, P], [P * H, MT], [1, H]], offset=0,
-                    scalar_offset=reg, indirect_dim=0),
-        dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync, oob_mode=oob,
+        src=down.ap(
+            pattern=[[DN_E, 1], [H, P], [P * H, MT], [1, H]],
+            offset=0,
+            scalar_offset=reg,
+            indirect_dim=0,
+        ),
+        dge_mode=nisa.dge_mode.hwdge,
+        engine=nisa.engine.sync,
+        oob_mode=oob,
     )
     # scale rows (14 KB) -> broadcast to the 128 partitions on the PE (ones[1, P] x row): a
     # stride-0 broadcast DMA would read them 128 times (1.8 MB per block)
     srow = bufs["srow"]
-    nisa.dma_copy(dst=srow[0:1, 0 : 2 * I],
-                  src=gu_scale.ap(pattern=[[2 * I, 1], [1, 1], [1, 2 * I]], offset=0, scalar_offset=reg,
-                                  indirect_dim=0),
-                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar, oob_mode=oob)
-    nisa.dma_copy(dst=srow[0:1, 2 * I : 2 * I + H],
-                  src=d_scale.ap(pattern=[[H, 1], [1, 1], [1, H]], offset=0, scalar_offset=reg, indirect_dim=0),
-                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync, oob_mode=oob)
+    nisa.dma_copy(
+        dst=srow[0:1, 0 : 2 * I],
+        src=gu_scale.ap(
+            pattern=[[2 * I, 1], [1, 1], [1, 2 * I]], offset=0, scalar_offset=reg, indirect_dim=0
+        ),
+        dge_mode=nisa.dge_mode.hwdge,
+        engine=nisa.engine.scalar,
+        oob_mode=oob,
+    )
+    nisa.dma_copy(
+        dst=srow[0:1, 2 * I : 2 * I + H],
+        src=d_scale.ap(
+            pattern=[[H, 1], [1, 1], [1, H]], offset=0, scalar_offset=reg, indirect_dim=0
+        ),
+        dge_mode=nisa.dge_mode.hwdge,
+        engine=nisa.engine.sync,
+        oob_mode=oob,
+    )
     for j in range((2 * I + H) // FMAX):
         pb = nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=pb, stationary=bufs["ones"], moving=srow[0:1, j * FMAX : (j + 1) * FMAX])
@@ -133,8 +179,11 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
     # ---- gather the block's token rows, transpose to [h (k-tiles), tokens]
     xb = nl.ndarray((P, H), dtype=bf, buffer=nl.sbuf)
     nisa.memset(dst=xb, value=0.0)
-    nisa.dma_copy(dst=xb, src=hidden.ap([[H, P], [1, H]], offset=0, vector_offset=ids, indirect_dim=0),
-                  oob_mode=oob)
+    nisa.dma_copy(
+        dst=xb,
+        src=hidden.ap([[H, P], [1, H]], offset=0, vector_offset=ids, indirect_dim=0),
+        oob_mode=oob,
+    )
     xT = nl.ndarray((P, KT, P), dtype=bf, buffer=nl.sbuf)
     for kq in range(KT // 4):
         tp = nl.ndarray((P, 4, P), dtype=bf, buffer=nl.psum)
@@ -148,8 +197,12 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
     ps = [nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum) for _ in range(NG)]
     for k in range(KT):
         for j in range(NG):
-            nisa.nc_matmul(dst=ps[j], stationary=xT[:, k, :], moving=wg[:, k, j * FMAX : (j + 1) * FMAX],
-                           accumulate=(k > 0))
+            nisa.nc_matmul(
+                dst=ps[j],
+                stationary=xT[:, k, :],
+                moving=wg[:, k, j * FMAX : (j + 1) * FMAX],
+                accumulate=(k > 0),
+            )
     # dequant on eviction; act = silu(g * sg) * (u * su), [tokens, I]
     g = nl.ndarray((P, I), dtype=f32, buffer=nl.sbuf)
     u = nl.ndarray((P, I), dtype=f32, buffer=nl.sbuf)
@@ -158,8 +211,12 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
             a, b = max(lo, j * FMAX), min(hi, (j + 1) * FMAX)
             if a >= b:
                 continue
-            nisa.tensor_tensor(dst=dst[:, a - o : b - o], data1=ps[j][:, a - j * FMAX : b - j * FMAX],
-                               data2=sg[:, a:b], op=nl.multiply)
+            nisa.tensor_tensor(
+                dst=dst[:, a - o : b - o],
+                data1=ps[j][:, a - j * FMAX : b - j * FMAX],
+                data2=sg[:, a:b],
+                op=nl.multiply,
+            )
     nisa.activation(dst=g, op=nl.silu, data=g)
     act = nl.ndarray((P, I), dtype=bf, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=act, data1=g, data2=u, op=nl.multiply)
@@ -175,47 +232,70 @@ def _block(hidden, gate_up, down, gu_scale, d_scale, tok2, exp2, aff2, out, bufs
     pd = [nl.ndarray((P, FMAX), dtype=f32, buffer=nl.psum) for _ in range(ND)]
     for m in range(MT):
         for j in range(ND):
-            nisa.nc_matmul(dst=pd[j], stationary=actT[:, m, :], moving=wd[:, m, j * FMAX : (j + 1) * FMAX],
-                           accumulate=(m > 0))
-    if rmw_dma:
-        # scatter read-modify-write in the DMA engine: out[c][ids] += y (fp32 add); the ids of a
-        # block are unique (one slot per token and expert), padding (-1) is skipped. y stays f32:
-        # rounding it to bf16 first would round twice (the greedy text then differs from the
-        # reference on a near-tie token)
-        y = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
-        for j in range(ND):
-            nisa.scalar_tensor_tensor(dst=y[:, j * FMAX : (j + 1) * FMAX], data=pd[j], op0=nl.multiply,
-                                      operand0=aff, op1=nl.multiply, operand1=sd[:, j * FMAX : (j + 1) * FMAX])
-        dst = out.ap([[H, P], [1, H]], offset=c * T * H, vector_offset=ids, indirect_dim=0)
-        nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add, oob_mode=oob)
-        return
-    old = nl.ndarray((P, H), dtype=bf, buffer=nl.sbuf)
-    nisa.dma_copy(dst=old, src=out.ap([[H, P], [1, H]], offset=c * T * H, vector_offset=ids, indirect_dim=0),
-                  oob_mode=oob)
+            nisa.nc_matmul(
+                dst=pd[j],
+                stationary=actT[:, m, :],
+                moving=wd[:, m, j * FMAX : (j + 1) * FMAX],
+                accumulate=(m > 0),
+            )
+    # scatter read-modify-write in the DMA engine: out[c][ids] += y (fp32 add); the ids of a block
+    # are unique (one slot per token and expert), padding (-1) is skipped. y stays f32: rounding it
+    # to bf16 first would round twice (the greedy text then differs from the reference on a
+    # near-tie token)
     y = nl.ndarray((P, H), dtype=f32, buffer=nl.sbuf)
     for j in range(ND):
-        nisa.scalar_tensor_tensor(dst=y[:, j * FMAX : (j + 1) * FMAX], data=pd[j], op0=nl.multiply,
-                                  operand0=aff, op1=nl.multiply, operand1=sd[:, j * FMAX : (j + 1) * FMAX])
-    new = nl.ndarray((P, H), dtype=bf, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=new, data1=y, data2=old, op=nl.add)
-    nisa.dma_copy(dst=out.ap([[H, P], [1, H]], offset=c * T * H, vector_offset=ids, indirect_dim=0),
-                  src=new, oob_mode=oob)
+        nisa.scalar_tensor_tensor(
+            dst=y[:, j * FMAX : (j + 1) * FMAX],
+            data=pd[j],
+            op0=nl.multiply,
+            operand0=aff,
+            op1=nl.multiply,
+            operand1=sd[:, j * FMAX : (j + 1) * FMAX],
+        )
+    dst = out.ap([[H, P], [1, H]], offset=c * T * H, vector_offset=ids, indirect_dim=0)
+    nisa.dma_compute(dst=dst, srcs=[dst, y], reduce_op=nl.add, oob_mode=oob)
 
 
 @nki.jit
-def moe_prefill_w8(hidden, aff_blk, gate_up, down, gu_scale, d_scale, tok_ids, blk_exp, tail_cnt,
-                   block_size: int = 128, static_blocks: int = 32, rmw_dma: bool = True,
-                   combine: bool = True, src_tag: int = 0):
+def moe_prefill_w8(
+    hidden,
+    aff_blk,
+    gate_up,
+    down,
+    gu_scale,
+    d_scale,
+    tok_ids,
+    blk_exp,
+    tail_cnt,
+    block_size: int = 128,
+    static_blocks: int = 32,
+    src_tag: int = 0,
+):
     """Slot mapping from ``build_blockwise_mapping`` (tok_ids / aff_blk / blk_exp)."""
     N, B = tok_ids.shape
     assert B == P == block_size, "block_size must be 128"
-    slots = (tok_ids.reshape((N // 2, 2 * B)), blk_exp.reshape((N // 2, 2)), aff_blk.reshape((N // 2, 2 * B)), None)
-    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks, rmw_dma, combine)
+    slots = (
+        tok_ids.reshape((N // 2, 2 * B)),
+        blk_exp.reshape((N // 2, 2)),
+        aff_blk.reshape((N // 2, 2 * B)),
+        None,
+    )
+    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks)
 
 
 @nki.jit
-def moe_prefill_w8m(hidden, aff_t, gate_up, down, gu_scale, d_scale, blk_tab, tail_cnt,
-                    static_blocks: int = 32, src_tag: int = 0):
+def moe_prefill_w8m(
+    hidden,
+    aff_t,
+    gate_up,
+    down,
+    gu_scale,
+    d_scale,
+    blk_tab,
+    tail_cnt,
+    static_blocks: int = 32,
+    src_tag: int = 0,
+):
     """In-kernel slot mapping. aff_t [EL, T] f32: the local experts' routing weights (0 = not
     routed / padding). blk_tab [N, 2] int32: per block (expert, list row e * T / 128 + j) for
     block j of expert e; empty blocks: (EL, EL * T / 128) -> weight loads skipped, slots -1.
@@ -255,15 +335,23 @@ def moe_prefill_w8m(hidden, aff_t, gate_up, down, gu_scale, d_scale, blk_tab, ta
     nisa.dma_copy(dst=lidx[EL : EL + 1, :], src=pad_i)
     nisa.dma_copy(dst=lflat[EL : EL + 1, :], src=pad_i)
     R = (EL + 1) * T // P
-    slots = (None, None, None, (blk_tab.reshape((N // 2, 4)), lidx.reshape((R, P)), lflat.reshape((R, P)),
-                                aff_t.reshape((EL * T, 1))))
-    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks, True, True)
+    slots = (
+        None,
+        None,
+        None,
+        (
+            blk_tab.reshape((N // 2, 4)),
+            lidx.reshape((R, P)),
+            lflat.reshape((R, P)),
+            aff_t.reshape((EL * T, 1)),
+        ),
+    )
+    return _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks)
 
 
-def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks, rmw_dma, combine):
+def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, static_blocks):
     T, H = hidden.shape
-    EL, I, _ = down.shape
-    B = P
+    EL, I, _ = down.shape  # noqa: E741
     tok2, exp2, aff2, lists = slots
     assert N % 2 == 0 and static_blocks % 2 == 0
     assert H % FMAX == 0 and (2 * I) % FMAX == 0 and I % P == 0
@@ -300,10 +388,20 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, stat
     NB = 2
     bufs = [_bufs() for _ in range(NB)]
     gu4 = gate_up.reshape((EL, H, 2 * I))
-    args = (hidden, gu4, down, gu_scale.reshape((EL, 2 * I)), d_scale.reshape((EL, H)), tok2, exp2, aff2, out)
+    args = (
+        hidden,
+        gu4,
+        down,
+        gu_scale.reshape((EL, 2 * I)),
+        d_scale.reshape((EL, H)),
+        tok2,
+        exp2,
+        aff2,
+        out,
+    )
     S2 = min(static_blocks, N) // 2
     for r in range(S2):
-        _block(*args, bufs[r % NB], c, T, row_off=r, rmw_dma=rmw_dma, lists=lists)
+        _block(*args, bufs[r % NB], c, T, row_off=r, lists=lists)
 
     # dynamic tail: block pairs S2 .. S2 + tail_cnt[c] - 1
     cnt = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -311,11 +409,9 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, stat
     n_tail = nisa.scalar_load(cnt)
 
     def _tail(i):
-        _block(*args, bufs[0], c, T, row_off=S2, reg_i=i, rmw_dma=rmw_dma, lists=lists)
+        _block(*args, bufs[0], c, T, row_off=S2, reg_i=i, lists=lists)
 
     nl.fori_loop(0, n_tail, _tail)
-    if not combine:
-        return out
     # sum the two partials in the DMA engines: core c adds rows [c * T/2, (c + 1) * T/2) of the
     # core-1 partial into the core-0 partial; the caller takes rows [0, T)
     nisa.core_barrier(out, (0, 1))
@@ -324,7 +420,10 @@ def _moe_body(hidden, gate_up, down, gu_scale, d_scale, slots, N, tail_cnt, stat
     assert half % R == 0
     for t in range(half // R):
         r0 = c * half + t * R
-        nisa.dma_compute(dst=out[r0 : r0 + R, :], srcs=[out[r0 : r0 + R, :], out[T + r0 : T + r0 + R, :]],
-                         reduce_op=nl.add)
+        nisa.dma_compute(
+            dst=out[r0 : r0 + R, :],
+            srcs=[out[r0 : r0 + R, :], out[T + r0 : T + r0 + R, :]],
+            reduce_op=nl.add,
+        )
     nisa.core_barrier(out, (0, 1))
     return out
