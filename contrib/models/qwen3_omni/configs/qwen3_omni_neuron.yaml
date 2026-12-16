@@ -23,7 +23,14 @@ stages:
     # thinker KV pool: 4 x 4096 tokens (+ null block); the talker capture buffer mirrors it
     num_gpu_blocks_override: 513
     worker_cls: qwen3_omni_neuron.serving.Qwen3OmniSpeechWorker
-    limit_mm_per_prompt: {image: 0, video: 0, audio: 1}
+    limit_mm_per_prompt: {image: 1, video: 1, audio: 1}
+    # 1 fps sampling; frames keep their size up to 230400 pixels (HF smart_resize rounds to
+    # multiples of 32). The Qwen3-Omni processor's default video minimum (128x32x32 pixels)
+    # would upscale small videos, so the minimum is set to the image processor's 3136.
+    media_io_kwargs: {video: {video_backend: pyav, fps: 1, num_frames: -1}}
+    mm_processor_kwargs:
+      max_pixels: 230400
+      size: {shortest_edge: 3136, longest_edge: 230400}
     additional_config:
       logical_nc_config: 2
       neuron_config:
@@ -31,7 +38,13 @@ stages:
         num_batched_tokens_buckets: [128, 512, 2048]
         num_seqs_buckets: [1, 4]
         decode_context_length_buckets: [1024, 2048]
+      # vision tower (the runner's encoder): buckets in pre-merge patches, DP over the 4 cores;
+      # frames (<= 900 patches at 230400 pixels) are packed into 2048-patch attention blocks
       encoder_neuron_config:
+        encoder_attention_block_size: 2048
+        num_encoder_input_buckets: [8192, 16384, 32768]
+      # audio tower (second encoder, compiled by the worker): buckets in 128-row attention blocks
+      audio_encoder_neuron_config:
         encoder_attention_block_size: 128
         num_encoder_input_buckets: [1, 4, 8, 16]  # 16 blocks: 4 concurrent clips, up to ~96 s total (see get_max_encoder_embed_budget)
       qwen3_omni_speech:

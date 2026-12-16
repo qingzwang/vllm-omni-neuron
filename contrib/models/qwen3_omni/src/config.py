@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 import torch
 from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import EncoderNeuronConfig, NeuronConfig
-from vllm_neuron.model.qwen3_vl.config import Qwen3VLTextConfig, _from_hf_sub_config
+from vllm_neuron.model.qwen3_vl.config import (
+    Qwen3VLTextConfig,
+    Qwen3VLVisionConfig,
+    _from_hf_sub_config,
+)
 
 
 @dataclass
@@ -63,10 +67,11 @@ class Qwen3OmniThinkerConfig:
     """Top-level thinker config (text decoder + multimodal token ids)."""
 
     text_config: Qwen3OmniThinkerTextConfig | None = None
-    # Vision encoder: not wired yet. Audio encoder: Qwen3-ASR's encoder
-    # architecture (Omni sizes: d_model 1280, 32 layers, 20 heads), built when
-    # the runner passes an encoder_neuron_config.
-    vision_config: object | None = None
+    # Vision encoder: Qwen3-VL's vision tower (same architecture), driven by the runner's
+    # ``encoder_neuron_config``. Audio encoder: Qwen3-ASR's encoder architecture (Omni
+    # sizes: d_model 1280, 32 layers, 20 heads), driven by
+    # ``additional_config.audio_encoder_neuron_config``; see ``audio_encoder_neuron_config``.
+    vision_config: Qwen3VLVisionConfig | None = None
     audio_config: object | None = None
 
     image_token_id: int = 151655
@@ -91,13 +96,22 @@ class Qwen3OmniThinkerConfig:
         text = Qwen3OmniThinkerTextConfig.from_hf_config(thinker.text_config, text_neuron_config)
         text.tie_word_embeddings = bool(getattr(thinker.text_config, "tie_word_embeddings", False))
         talker = getattr(hf_config, "talker_config", None)
-        audio = None
-        if encoder_neuron_config is not None and getattr(thinker, "audio_config", None) is not None:
+        vision = audio = None
+        if (
+            encoder_neuron_config is not None
+            and getattr(thinker, "vision_config", None) is not None
+        ):
+            vision = Qwen3VLVisionConfig.from_hf_config(
+                thinker.vision_config, encoder_neuron_config
+            )
+        audio_nc = audio_encoder_neuron_config()
+        if audio_nc is not None and getattr(thinker, "audio_config", None) is not None:
             from vllm_neuron.model.qwen3_asr.config import Qwen3ASRAudioConfig
 
-            audio = Qwen3ASRAudioConfig.from_hf_config(thinker.audio_config, encoder_neuron_config)
+            audio = Qwen3ASRAudioConfig.from_hf_config(thinker.audio_config, audio_nc)
         return cls(
             text_config=text,
+            vision_config=vision,
             audio_config=audio,
             image_token_id=getattr(thinker, "image_token_id", 151655),
             video_token_id=getattr(thinker, "video_token_id", 151656),
@@ -111,3 +125,23 @@ class Qwen3OmniThinkerConfig:
             if talker is not None
             else 24,
         )
+
+
+def audio_encoder_neuron_config(vllm_config=None) -> EncoderNeuronConfig | None:
+    """The audio tower's EncoderNeuronConfig, from ``additional_config.audio_encoder_neuron_config``.
+
+    The vLLM Neuron runner drives one encoder through ``encoder_neuron_config``; for
+    Qwen3-Omni that is the vision tower (its buckets count pre-merge patches). The audio
+    tower has its own buckets (attention blocks) and its own TP/DP, so it gets its own
+    config; ``serving.Qwen3OmniSpeechWorker`` compiles and warms it.
+    """
+    if vllm_config is None:
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+    d = (getattr(vllm_config, "additional_config", None) or {}).get("audio_encoder_neuron_config")
+    if not d:
+        return None
+    cfg = EncoderNeuronConfig.from_dict(dict(d))
+    cfg.resolve_tp_dp(vllm_config.parallel_config.world_size)
+    return cfg

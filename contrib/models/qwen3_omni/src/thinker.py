@@ -29,7 +29,9 @@ from vllm_neuron.model.interfaces import (
     SupportsEncoderBudget,
     SupportsEncoderCacheLayout,
     SupportsEncoderWarmup,
+    SupportsMaxPixels,
     SupportsMRoPE,
+    SupportsSpatialMerge,
 )
 from vllm_neuron.model.qwen3_vl.model_bf16 import (
     Qwen3VLTextAttention,
@@ -38,7 +40,9 @@ from vllm_neuron.model.qwen3_vl.model_bf16 import (
 from vllm_neuron.model.qwen3_vl.model_common import (
     Qwen3VLGenerationMixin,
     Qwen3VLTextBackboneForwardMixin,
+    _vision_pack_buffers,
 )
+from vllm_neuron.model.qwen3_vl.vision_encoder_bf16 import Qwen3VLVisionModel
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
@@ -50,7 +54,11 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeThinkerProcessingInfo,
 )
 
-from .config import Qwen3OmniThinkerConfig, Qwen3OmniThinkerTextConfig
+from .config import (
+    Qwen3OmniThinkerConfig,
+    Qwen3OmniThinkerTextConfig,
+    audio_encoder_neuron_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +159,93 @@ def _speech_enabled() -> bool:
     return bool((ac.get("qwen3_omni_speech") or {}).get("enable", False))
 
 
+def _thinker_hf(hf_config):
+    return getattr(hf_config, "thinker_config", hf_config)
+
+
+def _audio_embed_budget(hf_config, audio_nc) -> int:
+    """Audio tokens one encoder step may carry: (largest bucket - reserve) blocks.
+
+    The encoder packs each clip into its own blocks (a segment never crosses a block), so
+    every clip can waste up to one block. Reserve one block per clip that can share a step,
+    so any admitted mix fits the largest bucket (else plan_audio_blocks raises and takes
+    the server down).
+    """
+    from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import (
+        get_max_real_tokens_per_block,
+    )
+
+    per_block = get_max_real_tokens_per_block(hf_config, audio_nc.encoder_attention_block_size)
+    reserve = 4
+    max_blocks = max(audio_nc.num_encoder_input_buckets)
+    if max_blocks <= reserve:
+        logger.warning(
+            "Qwen3-Omni: largest audio encoder bucket (%d blocks) <= %d clips per step; "
+            "concurrent long clips can overflow it. Add a bucket of >= %d blocks.",
+            max_blocks,
+            reserve,
+            2 * reserve,
+        )
+        return max_blocks * per_block
+    return (max_blocks - reserve) * per_block
+
+
+def _omni_mrope(config):
+    """vLLM-Omni's ``get_mrope_input_positions`` bound to a shim with this config's fields."""
+    import types
+
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeThinkerForConditionalGeneration as _VO,
+    )
+
+    vc = config.vision_config
+    shim = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            vision_config=types.SimpleNamespace(
+                spatial_merge_size=vc.spatial_merge_size if vc is not None else 2
+            ),
+            position_id_per_seconds=config.position_id_per_seconds,
+        )
+    )
+    for name in (
+        "_compute_audio_token_count",
+        "_get_audio_for_video_mapping",
+        "iter_mm_features",
+        "_compute_interleaved_positions",
+    ):
+        setattr(shim, name, types.MethodType(getattr(_VO, name), shim))
+    return types.MethodType(_VO.get_mrope_input_positions, shim)
+
+
+class Qwen3OmniVisionModel(Qwen3VLVisionModel):
+    """Qwen3-VL's Neuron vision tower with the Qwen3-Omni checkpoint names.
+
+    Same architecture (27 blocks, deepstack mergers after blocks 8/16/24). The checkpoint
+    keeps it at ``thinker.visual.*`` and names the mergers ``merger.{ln_q, mlp.0, mlp.2}``
+    and ``merger_list.j.*`` (Qwen3-VL: ``linear_fc1/fc2/norm``, ``deepstack_merger_list``).
+    """
+
+    @staticmethod
+    def build_weight_mappings(depth, deepstack_visual_indexes):
+        vl = Qwen3VLVisionModel.build_weight_mappings(depth, deepstack_visual_indexes)
+        rename = [
+            ("model.visual.deepstack_merger_list.", "thinker.visual.merger_list."),
+            ("model.visual.", "thinker.visual."),
+        ]
+        sub = [(".linear_fc1.", ".mlp.0."), (".linear_fc2.", ".mlp.2."), (".norm.", ".ln_q.")]
+        out = {}
+        for ours, key in vl.items():
+            for a, b in rename:
+                if key.startswith(a):
+                    key = b + key[len(a) :]
+                    break
+            if ".merger" in key:
+                for a, b in sub:
+                    key = key.replace(a, b)
+            out[ours] = key
+        return out
+
+
 def _is_fp8(t) -> bool:
     return t is not None and t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
@@ -158,7 +253,15 @@ def _is_fp8(t) -> bool:
 class Qwen3OmniThinkerAttention(Qwen3VLTextAttention):
     """``Qwen3VLTextAttention`` plus an FP8 KV cache: prefill quantizes K / V on write (K in
     the packed layout ``[blocks, 1, block / 2, d, 2]`` the segmented-prefill and decode kernels
-    read). The decode path is the thinker megakernel (``fp8_packed`` + unit k / v scales)."""
+    read). The decode path is the thinker megakernel (``fp8_packed`` + unit k / v scales).
+
+    Packed K is written as whole token pairs with one plain ``index_put_``. A prefill chunk
+    starts on a KV block boundary (segmented prefill needs that, and the scheduler aligns
+    cut chunks), so rows ``2i, 2i + 1`` are one pair. The lane after an odd last token is a
+    future position: decode writes it before any read. vllm-neuron's ``scatter_packed_k``
+    gathers the cache to merge half pairs; with both FP8 caches updated in the graph, that
+    makes the compiler copy the whole K and V pools on every prefill (+25 ms at 512 rows,
+    16385 blocks: 6.4 GB extra HBM read and write)."""
 
     @property
     def kv_fp8(self) -> bool:
@@ -173,7 +276,6 @@ class Qwen3OmniThinkerAttention(Qwen3VLTextAttention):
             return super().forward_prefill(
                 hidden_states, positions, position_embeddings, attn_metadata
             )
-        from vllm_neuron.functional.attention.attention_decode import scatter_packed_k
         from vllm_neuron.model.kv_cache import paged_slot_indices
         from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX, validate_fp8_segmented_supported
 
@@ -215,8 +317,9 @@ class Qwen3OmniThinkerAttention(Qwen3VLTextAttention):
         heads = heads.repeat_interleave(slot_mapping.shape[0])
         blk, off = blk.repeat(nkh), off.repeat(nkh)
         self.v_cache.index_put_((blk, heads, off), v_q)
-        if self.fp8_packed:
-            scatter_packed_k(self.k_cache, k_q, blk, heads, off)
+        if self.fp8_packed:  # whole pairs [d, 2] at (block, head, position // 2)
+            k_pairs = k_q.view(-1, 2, d).transpose(1, 2).contiguous()
+            self.k_cache.index_put_((blk[0::2], heads[0::2], off[0::2] // 2), k_pairs)
         else:
             self.k_cache.index_put_((blk, heads, off), k_q)
 
@@ -765,12 +868,15 @@ class NeuronQwen3OmniThinkerForCausalLM(
     SupportsEncoderWarmup,
     SupportsEncoderBudget,
     SupportsEncoderCacheLayout,
+    SupportsSpatialMerge,
+    SupportsMaxPixels,
 ):
-    """Thinker LM: text + audio in, text out (vision encoder not wired yet).
+    """Thinker LM: text + audio + image + video in, text out.
 
-    The audio tower is Qwen3-ASR's Neuron encoder at Omni sizes; its
-    ``embed_multimodal`` writes encoder outputs straight into the runner's
-    on-device encoder cache, which the prefill merges at the audio placeholders.
+    The vision tower is Qwen3-VL's Neuron tower and the audio tower Qwen3-ASR's Neuron
+    encoder, both at Omni sizes. Their ``embed_multimodal`` writes encoder outputs straight
+    into the runner's on-device encoder cache, which the prefill merges at the placeholders
+    (vision rows also carry the deepstack embeddings added after decoder layers 0-2).
     """
 
     supports_multimodal = True
@@ -790,8 +896,12 @@ class NeuronQwen3OmniThinkerForCausalLM(
             from vllm_neuron.model.qwen3_asr.audio_encoder_bf16 import Qwen3ASREncoder
 
             self.audio_tower = Qwen3ASREncoder(config.audio_config)
-        self.mm_language_model_only = self.audio_tower is None
-        self._vision_pack_buffers = {}
+        if config.vision_config is not None:
+            self.visual = Qwen3OmniVisionModel(config.vision_config, dtype=torch.bfloat16)
+            self._vision_pack_buffers = _vision_pack_buffers(config.vision_config.neuron_config)
+        else:
+            self._vision_pack_buffers = {}
+        self.mm_language_model_only = self.audio_tower is None and self.visual is None
         self.language_model = Qwen3OmniThinkerTextModel(config.text_config)
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -840,16 +950,32 @@ class NeuronQwen3OmniThinkerForCausalLM(
         )
 
     # -- encoders (runner hooks) -------------------------------------------------
+    #
+    # Two towers share the runner's on-device encoder cache. Its rows are
+    # ``out_hidden_size * (1 + len(deepstack_visual_indexes))`` wide (main embedding then
+    # the three deepstack levels), the layout the Qwen3-VL text backbone reads at prefill.
+    # * vision: the runner's encoder (``get_encoder``, ``encoder_neuron_config``: buckets
+    #   in pre-merge patches); Qwen3-VL's Neuron tower and ``embed_multimodal``.
+    # * audio: compiled and warmed by ``serving.Qwen3OmniSpeechWorker`` from
+    #   ``audio_encoder_neuron_config`` (buckets in attention blocks). Its output projection
+    #   is zero-padded to the row width, so audio rows carry zero deepstack terms.
 
     def get_encoder(self):
         return self.visual if self.visual is not None else self.audio_tower
 
     def build_encoder_synthetic_inputs(self, bucket, encoder_neuron_config, device):
+        if self.visual is not None:
+            return Qwen3VLGenerationMixin.build_encoder_synthetic_inputs(
+                self, bucket, encoder_neuron_config, device
+            )
+        return self.build_audio_synthetic_inputs(bucket, encoder_neuron_config, device)
+
+    def build_audio_synthetic_inputs(self, bucket, audio_neuron_config, device):
         from vllm_neuron.model.qwen3_asr.model_bf16 import (
             Qwen3ASRForConditionalGeneration as _ASR,
         )
 
-        return _ASR.build_encoder_synthetic_inputs(self, bucket, encoder_neuron_config, device)
+        return _ASR.build_encoder_synthetic_inputs(self, bucket, audio_neuron_config, device)
 
     def embed_multimodal(self, encoder_cache=None, mm_hashes=None, **kwargs):
         if kwargs.get("input_audio_features") is not None:
@@ -858,76 +984,85 @@ class NeuronQwen3OmniThinkerForCausalLM(
             )
 
             if self.audio_tower is None:
-                raise ValueError(
-                    "audio input needs an encoder_neuron_config (audio tower not built)"
-                )
+                raise ValueError("audio input needs additional_config.audio_encoder_neuron_config")
             return _ASR.embed_multimodal(
                 self, encoder_cache=encoder_cache, mm_hashes=mm_hashes, **kwargs
             )
-        raise NotImplementedError("Qwen3-Omni on Neuron: image/video inputs are not wired yet.")
+        if kwargs.get("pixel_values") is not None or kwargs.get("pixel_values_videos") is not None:
+            if self.visual is None:
+                raise ValueError("image/video input needs an encoder_neuron_config (vision)")
+            vision_kw = {
+                k: kwargs[k]
+                for k in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
+                if kwargs.get(k) is not None
+            }
+            return Qwen3VLGenerationMixin.embed_multimodal(
+                self, encoder_cache=encoder_cache, mm_hashes=mm_hashes, **vision_kw
+            )
+        raise ValueError(f"Qwen3-Omni: no encoder input in {sorted(kwargs)}")
+
+    @classmethod
+    def get_vision_token_merge_factor(cls, hf_config) -> int:
+        return _thinker_hf(hf_config).vision_config.spatial_merge_size ** 2
+
+    @classmethod
+    def get_max_pixels_token_count(cls, hf_config, max_pixels: int) -> int:
+        return max_pixels // (_thinker_hf(hf_config).vision_config.patch_size ** 2)
 
     @classmethod
     def get_max_encoder_embed_budget(cls, hf_config, encoder_neuron_config):
-        from vllm_neuron.model.qwen3_asr.factory import Qwen3ASRForConditionalGeneration as _F
-        from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import (
-            get_max_real_tokens_per_block,
-        )
+        """Per-step encoder budget (embed tokens): min of the vision and audio budgets.
 
-        budget = _F.get_max_encoder_embed_budget(hf_config, encoder_neuron_config)
-        if budget is None:
-            return None
-        # The scheduler caps encoder *tokens* per step at this budget, but the encoder packs
-        # each clip into its own blocks (a segment never crosses a block), so every clip can
-        # waste up to one block. Reserve one block per clip that can share a step (one audio
-        # per prompt x max_num_seqs), so any admitted mix fits the largest bucket. Without it,
-        # e.g. 3 clips of ~9.5 s (within the token budget) need 6 blocks > bucket 4 and the
-        # worker raises in plan_audio_blocks, taking the whole server down.
-        per_block = get_max_real_tokens_per_block(
-            hf_config, encoder_neuron_config.encoder_attention_block_size
-        )
-        reserve = 4
-        max_blocks = max(encoder_neuron_config.num_encoder_input_buckets)
-        if max_blocks <= reserve:
-            logger.warning(
-                "Qwen3-Omni: largest audio encoder bucket (%d blocks) <= %d clips per step; concurrent "
-                "long clips can overflow it. Add a bucket of >= %d blocks.",
-                max_blocks,
-                reserve,
-                2 * reserve,
+        The scheduler caps the encoder tokens of one step at this value, whatever their
+        modality, so each tower's largest bucket must hold a step of only its own items.
+        """
+        budgets = []
+        if encoder_neuron_config is not None and encoder_neuron_config.num_encoder_input_buckets:
+            budgets.append(
+                max(encoder_neuron_config.num_encoder_input_buckets)
+                // cls.get_vision_token_merge_factor(hf_config)
             )
-            return budget
-        return (max_blocks - reserve) * per_block
+        try:
+            audio_nc = audio_encoder_neuron_config()
+        except Exception:  # noqa: BLE001 - no current vLLM config in this process
+            audio_nc = None
+        if audio_nc is not None and audio_nc.num_encoder_input_buckets:
+            budgets.append(_audio_embed_budget(hf_config, audio_nc))
+        return min(budgets) if budgets else None
 
     @classmethod
     def get_encoder_cache_block_size(cls, hf_config, encoder_neuron_config):
-        from vllm_neuron.model.qwen3_asr.factory import Qwen3ASRForConditionalGeneration as _F
-
-        return _F.get_encoder_cache_block_size(hf_config, encoder_neuron_config)
+        # One cache row per embed token: a video frame (merged H*W) and an audio clip
+        # both fill whole blocks of 1.
+        block_size = encoder_neuron_config.encoder_cache_block_size
+        if block_size not in (None, 1):
+            raise ValueError(
+                "Qwen3-Omni: encoder_cache_block_size must be 1 (shared by audio and vision)"
+            )
+        return 1
 
     @classmethod
     def get_encoder_cache_blocks_needed(cls, hf_config, encoder_neuron_config, encoder_cache_size):
-        from vllm_neuron.model.qwen3_asr.factory import Qwen3ASRForConditionalGeneration as _F
+        return encoder_cache_size
 
-        return _F.get_encoder_cache_blocks_needed(
-            hf_config, encoder_neuron_config, encoder_cache_size
-        )
+    @classmethod
+    def get_placeholder_is_embed(cls, hf_config, modality, placeholder_token_ids):
+        if modality != "video":
+            return None
+        video_token_id = _thinker_hf(hf_config).video_token_id
+        return [tok == video_token_id for tok in placeholder_token_ids]
 
     # -- M-RoPE ---------------------------------------------------------------
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
-        """Text and audio M-RoPE: the three axes share sequential positions.
+        """Qwen3-Omni M-RoPE (vLLM-Omni's implementation, bound to a config shim).
 
-        Qwen3-Omni gives audio tokens sequential positions on all three axes
-        (HF ``get_rope_index``), so text+audio prompts are a plain arange.
-        Image/video (time-scaled grids, audio-in-video interleave) are not wired.
+        Text and audio: sequential positions on all three axes. Image: (t, h, w) grid with
+        t scaled by ``position_id_per_seconds``. Video: t scaled by
+        ``second_per_grid_ts * position_id_per_seconds``; with ``use_audio_in_video`` the
+        video and audio tokens are interleaved by time between audio bos/eos.
         """
-        for f in mm_features or ():
-            if getattr(f, "modality", "audio") != "audio":
-                raise NotImplementedError(
-                    "Qwen3-Omni on Neuron: image/video inputs are not wired yet."
-                )
-        n = len(input_tokens)
-        return torch.arange(n, dtype=torch.int64).unsqueeze(0).expand(3, -1).clone(), 0
+        return _omni_mrope(self.config)(input_tokens, mm_features)
 
     # -- weights ----------------------------------------------------------------
 
@@ -987,6 +1122,32 @@ class NeuronQwen3OmniThinkerForCausalLM(
         self.language_model.prepare_decode_megakernel()
         if _speech_enabled():  # the capture buffer only feeds the talker
             self.language_model.prepare_capture_buffer(device)
+        if self.visual is not None:
+            # thinker.visual.* (encoder TP group, CPU-side then moved by the runner)
+            self.visual.load_weights(checkpoint_path, device="cpu", cpu_mode=True)
         if self.audio_tower is not None:
             # thinker.audio_tower.* (encoder TP group, CPU-side then moved by the runner)
             self.audio_tower.load_weights(checkpoint_path, device="cpu", cpu_mode=True)
+            self._pad_audio_projection()
+
+    def _pad_audio_projection(self) -> None:
+        """Zero-pad the audio projector to the encoder cache row width.
+
+        With a vision tower the cache rows hold [main | deepstack x 3]; the audio tower
+        writes ``x.reshape(-1, row_width)``, so its output must be that wide. The extra
+        columns are exactly 0: audio positions get no deepstack term (as in HF).
+        """
+        vc = self.config.vision_config
+        if vc is None:
+            return
+        width = vc.out_hidden_size * (1 + len(vc.deepstack_visual_indexes or []))
+        proj = self.audio_tower.proj2
+        if proj.out_features == width:
+            return
+        padded = nn.Linear(proj.in_features, width, dtype=proj.weight.dtype)
+        with torch.no_grad():
+            padded.weight.zero_()
+            padded.bias.zero_()
+            padded.weight[: proj.out_features].copy_(proj.weight)
+            padded.bias[: proj.out_features].copy_(proj.bias)
+        self.audio_tower.proj2 = padded

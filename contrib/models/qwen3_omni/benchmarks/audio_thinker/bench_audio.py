@@ -1,7 +1,9 @@
-"""Closed-loop concurrency benchmark: audio-only input (16 kHz mono WAV, base64 input_audio), text output.
-usage: URL=... DATA=AUDIO_DIR python bench_audio.py OUT_DIR C:N [C:N ...]  (C concurrent clients, N measured requests)
-AUDIO_DIR is the output of extract_audio.py (manifest.jsonl + wav/), or of make_text_padded.py
-(entries with a "text" field: that text is put before the instruction). Env: MODEL, MAX_TOKENS (600), IGNORE_EOS (1).
+"""Closed-loop concurrency benchmark: one audio, video or image input per request, text output.
+usage: URL=... DATA=DIR python bench_audio.py OUT_DIR C:N [C:N ...]  (C concurrent clients, N measured requests)
+DIR holds manifest.jsonl. Each entry has one of "wav" (16 kHz mono WAV, sent as base64 input_audio;
+extract_audio.py), "video" (MP4 as a base64 data URL; ../video_thinker/prepare_videos.py) or "image",
+and optionally "text" (put before the instruction; make_text_padded.py). Env: MODEL, PROMPT,
+MAX_TOKENS (600), IGNORE_EOS (1), AUDIO_IN_VIDEO (0; 1 sends mm_processor_kwargs use_audio_in_video).
 Each level: 2*C warm-up requests (not counted), then N requests drawn in a fixed shuffled order
 from manifest.jsonl. Per request: TTFT (first content chunk), TPOT = (t_last - t_first) / (out - 1),
 E2E; prompt / completion tokens from the server's usage. Throughput = tokens / wall time of the
@@ -28,10 +30,32 @@ random.Random(0).shuffle(clips)
 b64 = {}
 
 
+AUDIO_IN_VIDEO = os.environ.get("AUDIO_IN_VIDEO", "0") == "1"
+
+
+def _b64(path):
+    if path not in b64:
+        with open(path, "rb") as f:
+            b64[path] = base64.b64encode(f.read()).decode()
+    return b64[path]
+
+
 def audio(c):
-    if c["wav"] not in b64:
-        b64[c["wav"]] = base64.b64encode(open(f"{D}/wav/{c['wav']}", "rb").read()).decode()
-    return b64[c["wav"]]
+    return _b64(f"{D}/wav/{c['wav']}")
+
+
+def media(c):
+    """The request's media part: a wav (input_audio), a video or an image (data URL).
+    "wav" wins: audio manifests also record their source video."""
+    if c.get("wav"):
+        return {"type": "input_audio", "input_audio": {"data": audio(c), "format": "wav"}}
+    if c.get("video"):
+        url = f"data:video/mp4;base64,{_b64(os.path.join(D, c['video']))}"
+        return {"type": "video_url", "video_url": {"url": url}}
+    if c.get("image"):
+        url = f"data:image/jpeg;base64,{_b64(os.path.join(D, c['image']))}"
+        return {"type": "image_url", "image_url": {"url": url}}
+    raise ValueError(f"manifest entry has no wav, video or image: {c}")
 
 
 def one(c):
@@ -46,7 +70,7 @@ def one(c):
             {
                 "role": "user",
                 "content": [
-                    {"type": "input_audio", "input_audio": {"data": audio(c), "format": "wav"}},
+                    media(c),
                     {
                         "type": "text",
                         "text": c["text"] + "\n\n" + PROMPT if c.get("text") else PROMPT,
@@ -57,6 +81,8 @@ def one(c):
     }
     if IGNORE_EOS:
         body["ignore_eos"] = True
+    if AUDIO_IN_VIDEO and c.get("video") and not c.get("wav"):
+        body["mm_processor_kwargs"] = {"use_audio_in_video": True}
     req = urllib.request.Request(
         URL, json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
@@ -88,8 +114,8 @@ def one(c):
     t1 = time.time()
     out = (usage or {}).get("completion_tokens") or nchunk
     return {
-        "wav": c["wav"],
-        "seconds": c["seconds"],
+        "wav": c.get("wav") or c.get("video") or c.get("image"),
+        "seconds": c.get("seconds", 0.0),
         "t0": t0,
         "t1": t1,
         "err": err,

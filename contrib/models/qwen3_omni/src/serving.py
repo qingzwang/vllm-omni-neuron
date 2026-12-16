@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import time
 import zlib
 from dataclasses import dataclass, field
@@ -42,6 +43,21 @@ from vllm.v1.outputs import ModelRunnerOutput
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 24000
+# Q3O_STEP_TIMING=1: rank 0 logs the wall time of every engine step that runs a prefill or an
+# encoder (debug; the step's device work is complete when its sampled tokens come back).
+_STEP_TIMING = os.environ.get("Q3O_STEP_TIMING", "0") == "1"
+
+
+def _step_meta(so) -> dict:
+    n = so.num_scheduled_tokens
+    pre = [r for r, k in n.items() if k > 1]
+    enc = {r: list(v) for r, v in (getattr(so, "scheduled_encoder_inputs", None) or {}).items()}
+    return {
+        "prefill_tokens": sum(n[r] for r in pre),
+        "prefill_reqs": len(pre),
+        "decode_reqs": len(n) - len(pre),
+        "encoder_items": sum(len(v) for v in enc.values()),
+    }
 
 
 @dataclass
@@ -121,6 +137,105 @@ class Qwen3OmniSpeechWorker(_base_worker()):
 
     def _speech_enabled(self) -> bool:
         return bool(_speech_cfg(self.vllm_config).get("enable", False))
+
+    # -- second encoder: the audio tower ------------------------------------------
+    #
+    # The vLLM Neuron runner compiles, traces and warms ONE encoder (``get_encoder()``,
+    # ``encoder_neuron_config``): the vision tower. The audio tower gets the same treatment
+    # here, from ``additional_config.audio_encoder_neuron_config``.
+
+    def _audio_tower_model(self):
+        """The thinker when it has both towers (audio is then the second encoder), else None."""
+        m = self._unwrap_encoder_model()
+        if m is None or getattr(m, "visual", None) is None:
+            return None
+        return m if getattr(m, "audio_tower", None) is not None else None
+
+    def _audio_nc(self):
+        from qwen3_omni_neuron.config import audio_encoder_neuron_config
+
+        nc = audio_encoder_neuron_config(self.vllm_config)
+        vnc = self.model_runner.encoder_neuron_config
+        if (
+            nc is not None
+            and vnc is not None
+            and (nc.tp_size, nc.dp_size) != (vnc.tp_size, vnc.dp_size)
+        ):
+            raise ValueError(
+                "Qwen3-Omni: the audio and vision encoders share the encoder TP/DP groups; "
+                f"audio tp/dp {(nc.tp_size, nc.dp_size)} != vision {(vnc.tp_size, vnc.dp_size)}"
+            )
+        return nc
+
+    def load_model(self) -> None:
+        super().load_model()
+        m = self._audio_tower_model()
+        runner = self.model_runner
+        if m is None or getattr(runner, "_compiled_encoder_attr", None) is None:
+            return  # no second tower, or eager/CPU mode (the runner compiled nothing)
+        m.audio_tower = runner._compile_model(m.audio_tower)
+        redecorate = runner.redecorate_compiled_model
+
+        def redecorate_with_audio():
+            redecorate()
+            tower = m.audio_tower
+            m.audio_tower = runner._compile_model(getattr(tower, "_orig_mod", tower))
+
+        runner.redecorate_compiled_model = redecorate_with_audio
+        logger.info("Qwen3-Omni: audio tower compiled as the second encoder")
+
+    def _audio_jobs(self, device):
+        m = self._audio_tower_model()
+        nc = self._audio_nc() if m is not None else None
+        if nc is None or not nc.num_encoder_input_buckets:
+            return m, nc, []
+        cache = self.model_runner.encoder_cache
+        shapes = sorted(
+            nc.get_encoder_graph_shapes(),
+            key=lambda sh: (sh.num_blocks * sh.block_size, sh.bucket),
+            reverse=True,
+        )
+        out = []
+        for block_size, bucket, _ in shapes:
+            with self._encoder_grad_context():
+                kw = m.build_audio_synthetic_inputs(bucket, nc.for_block_size(block_size), device)
+                kw["encoder_cache_buffer"] = cache.buffer
+            out.append((block_size, bucket, kw))
+        return m, nc, out
+
+    def _build_encoder_trace_jobs(self, *, native_compile_only: bool = False):
+        jobs = super()._build_encoder_trace_jobs(native_compile_only=native_compile_only)
+        if self._audio_tower_model() is None:
+            return jobs
+        if not native_compile_only:
+            logger.warning("Qwen3-Omni: audio tower trace jobs need the native compile route")
+            return jobs
+        m, _, audio = self._audio_jobs(self.model_runner.device)
+        args = self.model_runner.resolve_graph_compiler_args("encoder")
+        jobs += [(self._encoder_job_callable(m.audio_tower), kw, args) for _, _, kw in audio]
+        return jobs
+
+    def _warmup_encoder(self) -> None:
+        super()._warmup_encoder()
+        m = self._audio_tower_model()
+        if m is None:
+            return
+        from libtorch_neuronx_lite.compile.compiler_args import scoped_compiler_args
+
+        device = next(m.audio_tower.parameters()).device
+        _, _, audio = self._audio_jobs(device)
+        args = self.model_runner.resolve_graph_compiler_args("encoder")
+        for i, (block_size, bucket, kw) in enumerate(audio):
+            logger.info(
+                "  Audio encoder warmup [%d/%d]: bucket=%d blocks, block_size=%d",
+                i + 1,
+                len(audio),
+                bucket,
+                block_size,
+            )
+            with self._encoder_grad_context(), scoped_compiler_args(args):
+                m.audio_tower(**kw)
+        logger.info("Audio encoder warmup complete")
 
     def compile_or_warm_up_model(self):
         times = super().compile_or_warm_up_model()
@@ -272,8 +387,14 @@ class Qwen3OmniSpeechWorker(_base_worker()):
         logger.info("Qwen3-Omni speech warmup on rank %d: %.1fs", rt.rank, time.time() - t0)
 
     def execute_model(self, scheduler_output):
+        if _STEP_TIMING:
+            self._step_t0 = time.perf_counter()
+            self._step_meta = _step_meta(scheduler_output)
         if not self._speech_enabled():
-            return super().execute_model(scheduler_output)
+            out = super().execute_model(scheduler_output)
+            if out is not None:
+                self._log_step()
+            return out
         if self._speech_remote_addr():
             return self._remote_execute(scheduler_output)
         st = self._speech()
@@ -304,8 +425,26 @@ class Qwen3OmniSpeechWorker(_base_worker()):
             return None  # sample_tokens follows
         return self._speech_step(out)
 
+    def _log_step(self):
+        meta = getattr(self, "_step_meta", None)
+        if meta is None or self.rank != 0:
+            return
+        self._step_meta = None
+        dt = (time.perf_counter() - self._step_t0) * 1e3
+        if meta["prefill_tokens"] or meta["encoder_items"]:
+            logger.info(
+                "[step] %.1f ms: %d prefill tokens (%d reqs), %d decode reqs, encoder %s",
+                dt,
+                meta["prefill_tokens"],
+                meta["prefill_reqs"],
+                meta["decode_reqs"],
+                meta["encoder_items"],
+            )
+
     def sample_tokens(self, grammar_output):
         out = super().sample_tokens(grammar_output)
+        if _STEP_TIMING:
+            self._log_step()
         if not self._speech_enabled():
             return out
         return self._remote_step(out) if self._speech_remote_addr() else self._speech_step(out)

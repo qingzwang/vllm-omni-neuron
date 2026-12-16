@@ -10,11 +10,11 @@
   - 输入：一段 16 kHz 单声道音频（47–481 token）加一段参考文本，总 prompt 为 6000–9973 token，平均约 7970 token。
   - 输出：每个请求固定 600 token。
 - **C=16 时的结果**
-  - 输出 **284 tok/s/卡**，输入 **3785 tok/s/卡**。
-  - TTFT P50/P90：**6.41 / 11.02 s**。
-  - TPOT P50/P90：**45.8 / 53.6 ms**。
+  - 输出 **297 tok/s/卡**，输入 **3965 tok/s/卡**。
+  - TTFT P50/P90：**5.27 / 9.44 s**。
+  - TPOT P50/P90：**45.1 / 51.4 ms**。
   - 全部 400 个测量请求均成功，无失败。
-- **C=1 时的结果**：TTFT P50/P90 为 690 / 921 ms，TPOT P50/P90 为 16.5 / 17.0 ms。
+- **C=1 时的结果**：TTFT P50/P90 为 612 / 816 ms，TPOT P50/P90 为 17.0 / 17.6 ms。
 
 ## 2. 测试环境
 
@@ -35,7 +35,7 @@
   - `max_model_len 32768`，`max_num_seqs 16`，`max_num_batched_tokens 4096`（chunked prefill，每步最多 4096 token），`block_size 32`，`num_gpu_blocks_override 16385`。
   - 关闭 prefix caching，`async_scheduling false`。
 - **bucket**：
-  - prefill：`[128, 512, 2048, 4096]`
+  - prefill：`[128, 512, 1024, 2048, 4096]`
   - decode batch：`[1, 4, 8, 16]`
   - decode 上下文：`[2048, 8192, 16384]`
   - 音频编码器：`[1, 4, 8, 16]`
@@ -108,29 +108,30 @@
 
 | 并发 | 请求数 | 失败 | 输出 tok/s/卡 | 输入 tok/s/卡 | 请求/s | TTFT P50 | TTFT P90 | TPOT P50 | TPOT P90 | E2E P50 | 平均输入 token |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | 32 | 0 | 55.7 | 734.6 | 0.09 | 690 ms | 921 ms | 16.5 ms | 17.0 ms | 10.58 s | 7919 |
-| 2 | 48 | 0 | 81.6 | 1098.2 | 0.14 | 1123 ms | 1584 ms | 22.3 ms | 23.7 ms | 14.85 s | 8076 |
-| 4 | 64 | 0 | 147.6 | 1953.7 | 0.25 | 1845 ms | 2905 ms | 24.0 ms | 25.9 ms | 16.26 s | 7941 |
-| 8 | 96 | 0 | 197.2 | 2596.9 | 0.33 | 3313 ms | 5643 ms | 35.2 ms | 39.1 ms | 24.24 s | 7901 |
-| 16 | 160 | 0 | **283.6** | **3784.8** | 0.47 | **6410 ms** | **11024 ms** | **45.8 ms** | **53.6 ms** | 33.82 s | 8006 |
+| 1 | 32 | 0 | 54.9 | 724.7 | 0.09 | 612 ms | 816 ms | 17.0 ms | 17.6 ms | 10.76 s | 7919 |
+| 2 | 48 | 0 | 81.9 | 1102.3 | 0.14 | 987 ms | 1383 ms | 22.6 ms | 23.7 ms | 14.77 s | 8076 |
+| 4 | 64 | 0 | 150.1 | 1986.4 | 0.25 | 1599 ms | 2547 ms | 24.0 ms | 25.7 ms | 16.00 s | 7941 |
+| 8 | 96 | 0 | 203.3 | 2677.5 | 0.34 | 2885 ms | 4836 ms | 34.5 ms | 38.0 ms | 23.62 s | 7901 |
+| 16 | 160 | 0 | **297.1** | **3964.8** | 0.50 | **5270 ms** | **9442 ms** | **45.1 ms** | **51.4 ms** | 32.25 s | 8006 |
 
 均值与 P99：
 
 | 并发 | TTFT mean | TTFT P99 | TPOT mean | TPOT P99 | E2E mean | E2E P99 |
 |---|---|---|---|---|---|---|
-| 1 | 769 ms | 931 ms | 16.7 ms | 17.1 ms | 10.78 s | 11.14 s |
-| 2 | 1123 ms | 1766 ms | 22.7 ms | 23.7 ms | 14.71 s | 15.09 s |
-| 4 | 1843 ms | 3362 ms | 24.1 ms | 26.4 ms | 16.26 s | 16.72 s |
-| 8 | 3285 ms | 6250 ms | 35.1 ms | 39.9 ms | 24.33 s | 24.95 s |
-| 16 | 6326 ms | 12318 ms | 45.9 ms | 55.8 ms | 33.84 s | 34.97 s |
+| 1 | 673 ms | 839 ms | 17.1 ms | 18.1 ms | 10.92 s | 11.60 s |
+| 2 | 982 ms | 1488 ms | 22.8 ms | 24.0 ms | 14.65 s | 14.98 s |
+| 4 | 1596 ms | 2870 ms | 24.0 ms | 26.0 ms | 15.99 s | 16.38 s |
+| 8 | 2833 ms | 5359 ms | 34.7 ms | 38.8 ms | 23.60 s | 24.09 s |
+| 16 | 5400 ms | 10429 ms | 44.9 ms | 53.3 ms | 32.30 s | 33.31 s |
 
 ### 解读
 
-- **单请求 prefill**：6k–10k token 的 prompt 按 4096 token 一块分 2–3 次 prefill，加上音频编码，C=1 时 TTFT 为 0.69–0.92 s。
+- **单请求 prefill**：6k–10k token 的 prompt 按 4096 token 一块分 2–3 次 prefill，加上音频编码，C=1 时 TTFT 为 0.61–0.82 s。
 - **并发升高后，prefill 和 decode 互相拖慢**：
   - 每个 4096 token 的 prefill 步都会让同批正在 decode 的序列等待。
-  - 到 C=16 时，每秒要 prefill 约 3.8k token，prefill 步占了相当一部分时间。所以 TPOT 从 C=4 的 24 ms 上升到 C=16 的 46 ms。
-  - 新请求也要排队，等前面的 prefill 和 decode 步做完，所以 TTFT 随并发近似线性增长，C=16 时 P50 为 6.4 s。
+  - 到 C=16 时，每秒要 prefill 约 4k token，prefill 步占了相当一部分时间。所以 TPOT 从 C=4 的 24 ms 上升到 C=16 的 45 ms。
+  - 新请求也要排队，等前面的 prefill 和 decode 步做完，所以 TTFT 随并发近似线性增长，C=16 时 P50 为 5.3 s。
+  - vllm-neuron 调度器每步只做 1 个请求的 prefill（`max_prefills_per_batch = 1`），prefill 步里也不带 decode，所以多个新请求的 prefill 是串行的。
 - **长上下文让 decode 变贵**：每个 decode 步都要读取约 8k token 的 KV。因此同样的 batch，单步耗时比短上下文时高。
 - **C=2 和 C=4 的 TPOT 接近**：C=2 会被 pad 到 batch 4 的 decode 图。
 
@@ -169,4 +170,3 @@ URL=... MODEL=... python $B/kv_quality.py fp8kv
 
 1. **长 prompt 下 prefill 与 decode 的相互干扰**：可以试小一些的 prefill chunk（例如 2048），或限制每步 prefill 的 token 数，以降低 TPOT 的 P90。代价是 TTFT 变长，需要实测权衡。
 2. **长上下文 decode attention**：分析 batch 16、8k 上下文时 decode megakernel 中 attention 和 MoE 的耗时占比。
-3. **FP8 KV 写入**：prefill 中的 K/V 量化和 packed-K scatter 目前是单独的算子，可以合并进 prefill attention kernel。

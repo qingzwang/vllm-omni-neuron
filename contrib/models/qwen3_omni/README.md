@@ -2,7 +2,7 @@
 
 [Qwen3-Omni-30B-A3B-Instruct](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) with
 vLLM-Omni and the `vllm-omni-neuron` plugin, served through the OpenAI-compatible server: text
-and audio input, streamed text and speech output. It runs either on one Trainium2 chip
+and audio input (plus image and video input with text output), streamed text and speech output. It runs either on one Trainium2 chip
 (`trn2.3xlarge`, 4 logical NeuronCores at LNC=2, up to 4 concurrent requests) or on two chips,
 with the speech stages on the second one (up to 16 concurrent requests). See
 [PERFORMANCE.md](PERFORMANCE.md) for the full measurements.
@@ -20,7 +20,9 @@ all of them co-located on the same 4 workers, as one stage (the plugin's
 
 | Component | Implementation |
 |---|---|
-| Audio encoder | `vllm_neuron`'s Qwen3-ASR Neuron encoder at Omni sizes, 128-token blocks, buckets of 1 / 4 / 8 / 16 blocks |
+| Audio encoder | `vllm_neuron`'s Qwen3-ASR Neuron encoder at Omni sizes, 128-token blocks, buckets of 1 / 4 / 8 / 16 blocks; with a vision tower it is a second encoder (`audio_encoder_neuron_config`, compiled and warmed up by the worker), its output zero-padded to the vision tower's deepstack row width |
+| Vision encoder | `vllm_neuron`'s Qwen3-VL vision tower (same architecture, Omni weight names), DP over the 4 cores, frames packed into 512 / 1024 / 2048-patch attention blocks (`encoder_graph_shapes`); Omni M-RoPE positions, including audio interleaved with video (`use_audio_in_video`) |
+| Video decoding | a `pyav` video loader (`src/video_loader.py`): the same frames as vLLM's `opencv` loader, decoded with FFmpeg frame threading |
 | Thinker prefill | TP4 attention, EP4 routed experts with an NKI W8A16 MoE kernel (`src/kernels/moe_prefill.py`): FP8 weights used directly by the PE, 128-token blocks split over the two cores, token-to-expert slot mapping built in the kernel |
 | Thinker decode | one NKI kernel for all 48 layers (`src/kernels/thinker_decode_megakernel.py`): residual stream resident in SBUF, SBUF all-gather reductions, next-layer weight prefetch, EP MoE with static expert slots (`src/kernels/ep_moe_v3.py`) |
 | Talker + code predictor | one compiled frame graph (codebook-0 pick, 15 code-predictor steps, 1 talker step), paged KV, sessions batched in buckets of 1 / 4 (/ 8 / 16 on two chips) (`src/speech.py`) |
@@ -139,12 +141,21 @@ Two chips (`trn2.48xlarge`, `qwen3_omni_neuron_split.yaml`), 15 minutes per conc
 The scheduler reserves a full `max_model_len` of KV cache per sequence, so concurrency is bounded
 by the KV pool; a bf16 pool for 16 x 32768 tokens does not fit next to the weights on one chip.
 
-Audio + text input, text output with `qwen3_omni_neuron_thinker_32k_fp8kv.yaml` (one chip,
-16 concurrent requests, prompts of 6k-10k tokens with one 16 kHz clip each, 600 output tokens):
-284 output tok/s, 3785 input tok/s, TTFT P50 / P90 6.4 / 11.0 s, TPOT P50 / P90 45.8 / 53.6 ms.
+Thinker only (text output) with `qwen3_omni_neuron_thinker_32k_fp8kv.yaml`: one chip, FP8 KV,
+16 concurrent requests, 600 output tokens each.
 
-Method, all concurrency levels and the FP8 KV accuracy checks:
-[benchmarks/audio_thinker/REPORT_zh.md](benchmarks/audio_thinker/REPORT_zh.md) (Chinese).
+| Input | Mean prompt | Output tok/s | TTFT P50 / P90 | TPOT P50 / P90 |
+|---|---|---|---|---|
+| Audio clip + text, 6k-10k tokens | 8006 | 297 | 5.27 / 9.44 s | 45.1 / 51.4 ms |
+| Video, 1 fps, <= 640x360 | 576 | 477 | 843 / 1588 ms | 32.1 / 33.6 ms |
+| Video + its audio track | 740 | 447 | 964 / 1817 ms | 33.8 / 36.8 ms |
+| Image | 108 | 509 | 617 / 1037 ms | 30.4 / 31.2 ms |
+| Video + its audio track + text, 6k-10k tokens | 7909 | 290 | 5.62 / 9.87 s | 45.7 / 52.5 ms |
+
+Method, all concurrency levels and the accuracy checks (Chinese):
+[benchmarks/audio_thinker/REPORT_zh.md](benchmarks/audio_thinker/REPORT_zh.md) (audio, FP8 KV
+quality) and [benchmarks/video_thinker/REPORT_zh.md](benchmarks/video_thinker/REPORT_zh.md)
+(video and image).
 
 ## Example Checkpoints
 
@@ -181,7 +192,9 @@ VLLM_NEURON_CPU_MODE=1 python -m pytest contrib/models/qwen3_omni/test/unit/ -v
 
 - Tested on `trn2.3xlarge` (TP4 / EP4 over 4 logical NeuronCores, LNC=2) and on two chips of a
   `trn2.48xlarge`.
-- Vision (image / video) input is not supported.
+- Image and video input are tested with text output only (the thinker-only config). Speech
+  output for image / video prompts is not supported yet: the talker uses 1D positions, and those
+  prompts need its 3D M-RoPE positions.
 - At most 4 concurrent requests on one chip (`max_num_seqs: 4`; the talker batches up to 4
   sessions), 16 on two chips.
 - Audio input is limited to about 96 s per request (1404 encoder tokens); longer inputs are
