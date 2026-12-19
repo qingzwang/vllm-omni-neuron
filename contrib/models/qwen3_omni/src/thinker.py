@@ -57,6 +57,7 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
 from .config import (
     Qwen3OmniThinkerConfig,
     Qwen3OmniThinkerTextConfig,
+    audio_embed_budget,
     audio_encoder_neuron_config,
 )
 
@@ -163,31 +164,25 @@ def _thinker_hf(hf_config):
     return getattr(hf_config, "thinker_config", hf_config)
 
 
-def _audio_embed_budget(hf_config, audio_nc) -> int:
-    """Audio tokens one encoder step may carry: (largest bucket - reserve) blocks.
+class _SlicedCache:
+    """An encoder cache whose ``allocate`` returns blocks already reserved for the item.
 
-    The encoder packs each clip into its own blocks (a segment never crosses a block), so
-    every clip can waste up to one block. Reserve one block per clip that can share a step,
-    so any admitted mix fits the largest bucket (else plan_audio_blocks raises and takes
-    the server down).
+    ``_embed_vision`` reserves a long video's blocks once and encodes it in frame runs;
+    each run's ``allocate`` call gets that run's slice. Everything else is the real cache.
     """
-    from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import (
-        get_max_real_tokens_per_block,
-    )
 
-    per_block = get_max_real_tokens_per_block(hf_config, audio_nc.encoder_attention_block_size)
-    reserve = 4
-    max_blocks = max(audio_nc.num_encoder_input_buckets)
-    if max_blocks <= reserve:
-        logger.warning(
-            "Qwen3-Omni: largest audio encoder bucket (%d blocks) <= %d clips per step; "
-            "concurrent long clips can overflow it. Add a bucket of >= %d blocks.",
-            max_blocks,
-            reserve,
-            2 * reserve,
+    def __init__(self, cache, block_ids):
+        self._cache, self._block_ids = cache, list(block_ids)
+
+    def allocate(self, mm_hash, tokens_per_block):
+        assert len(tokens_per_block) == len(self._block_ids), (
+            len(tokens_per_block),
+            len(self._block_ids),
         )
-        return max_blocks * per_block
-    return (max_blocks - reserve) * per_block
+        return self._block_ids
+
+    def __getattr__(self, name):
+        return getattr(self._cache, name)
 
 
 def _omni_mrope(config):
@@ -985,9 +980,23 @@ class NeuronQwen3OmniThinkerForCausalLM(
 
             if self.audio_tower is None:
                 raise ValueError("audio input needs additional_config.audio_encoder_neuron_config")
-            return _ASR.embed_multimodal(
-                self, encoder_cache=encoder_cache, mm_hashes=mm_hashes, **kwargs
-            )
+            feats = kwargs.pop("input_audio_features")
+            lens = kwargs.pop("audio_feature_lengths", None)
+            mask = kwargs.pop("feature_attention_mask", None)
+            lens = [int(v) for v in (lens.flatten() if lens is not None else mask.sum(-1)).tolist()]
+            starts = [0]
+            for n in lens:
+                starts.append(starts[-1] + n)
+            for a, b in self._audio_runs(lens):
+                _ASR.embed_multimodal(
+                    self,
+                    input_audio_features=feats[:, starts[a] : starts[b]],
+                    audio_feature_lengths=torch.tensor(lens[a:b]),
+                    encoder_cache=encoder_cache,
+                    mm_hashes=None if mm_hashes is None else list(mm_hashes[a:b]),
+                    **kwargs,
+                )
+            return None
         if kwargs.get("pixel_values") is not None or kwargs.get("pixel_values_videos") is not None:
             if self.visual is None:
                 raise ValueError("image/video input needs an encoder_neuron_config (vision)")
@@ -996,10 +1005,121 @@ class NeuronQwen3OmniThinkerForCausalLM(
                 for k in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
                 if kwargs.get(k) is not None
             }
-            return Qwen3VLGenerationMixin.embed_multimodal(
-                self, encoder_cache=encoder_cache, mm_hashes=mm_hashes, **vision_kw
-            )
+            return self._embed_vision(encoder_cache, mm_hashes, vision_kw)
         raise ValueError(f"Qwen3-Omni: no encoder input in {sorted(kwargs)}")
+
+    def _video_frame_runs(self, grid) -> list[tuple[int, int]]:
+        """Frame ranges [f0, f1) of one video [t, h, w] that each fit one vision graph."""
+        from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import split_items_for_bucket
+
+        nc = self.config.vision_config.neuron_config
+        t, h, w = (int(v) for v in grid)
+        runs = split_items_for_bucket(
+            [[h * w]] * t,
+            nc.get_attention_block_sizes(),
+            nc.num_encoder_input_buckets,
+            dp_size=nc.dp_size,
+            buckets_by_size=nc.get_buckets_by_block_size(),
+        )
+        return [(r[0], r[-1] + 1) for r in runs]
+
+    def _embed_vision(self, encoder_cache, mm_hashes, kw):
+        """Vision encode; a video larger than the largest vision graph is encoded in frame runs.
+
+        The vision tower attends within each frame ([1, h, w] grids, per-frame position
+        embeddings), so splitting a video between frames gives the same embeddings. The
+        video's encoder cache blocks are reserved once for the whole item; each run writes
+        its frames' slice (``_SlicedCache``).
+        """
+        grids = kw.get("video_grid_thw")
+        runs = [] if grids is None else [self._video_frame_runs(g) for g in grids.tolist()]
+        if all(len(r) == 1 for r in runs):
+            return Qwen3VLGenerationMixin.embed_multimodal(
+                self, encoder_cache=encoder_cache, mm_hashes=mm_hashes, **kw
+            )
+        pv = kw["pixel_values_videos"]
+        merge = self.get_vision_token_merge_factor(self.config)
+        cbs = encoder_cache.block_size
+        row = 0
+        for i, (g, frame_runs) in enumerate(zip(grids.tolist(), runs)):
+            t, h, w = g
+            rows = t * h * w
+            if len(frame_runs) == 1:
+                Qwen3VLGenerationMixin.embed_multimodal(
+                    self,
+                    encoder_cache=encoder_cache,
+                    mm_hashes=[mm_hashes[i]],
+                    pixel_values_videos=pv[row : row + rows],
+                    video_grid_thw=grids[i : i + 1],
+                )
+                row += rows
+                continue
+            per_frame = h * w // merge // cbs  # cache blocks of one frame
+            blocks = encoder_cache.allocate(mm_hashes[i], [cbs] * (t * per_frame))
+            for f0, f1 in frame_runs:
+                Qwen3VLGenerationMixin.embed_multimodal(
+                    self,
+                    encoder_cache=_SlicedCache(
+                        encoder_cache, blocks[f0 * per_frame : f1 * per_frame]
+                    ),
+                    mm_hashes=[mm_hashes[i]],
+                    pixel_values_videos=pv[row + f0 * h * w : row + f1 * h * w],
+                    video_grid_thw=torch.tensor([[f1 - f0, h, w]], dtype=grids.dtype),
+                )
+            logger.info(
+                "Qwen3-Omni: video of %d frames (%d embeds) encoded in %d runs",
+                t,
+                t * h * w // merge,
+                len(frame_runs),
+            )
+            row += rows
+        return None
+
+    def _audio_runs(self, feature_lens: list[int]) -> list[tuple[int, int]]:
+        """Split a step's audio clips into runs [a, b) that each fit the largest audio bucket.
+
+        The step budget is the vision tower's (``get_max_encoder_embed_budget``), so the
+        clips of one step can need more blocks than one audio graph holds. Clips stay in
+        order; a run grows while ``plan_audio_blocks`` still finds a bucket. One clip that
+        fits no bucket raises (the request check rejects such a clip before scheduling).
+        """
+        from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import plan_audio_blocks
+
+        ac = self.config.audio_config
+        nc = ac.neuron_config
+
+        def fits(lens):
+            try:
+                plan_audio_blocks(
+                    lens,
+                    block_size=nc.encoder_attention_block_size,
+                    window_tokens=ac.window_tokens,
+                    n_window=ac.n_window,
+                    n_window_infer=ac.n_window_infer,
+                    buckets=nc.num_encoder_input_buckets,
+                    one_item_per_block=True,
+                    dp_size=nc.dp_size,
+                )
+            except ValueError:
+                return False
+            return True
+
+        if fits(feature_lens):
+            return [(0, len(feature_lens))]
+        runs, a = [], 0
+        for b in range(1, len(feature_lens) + 1):
+            if not fits(feature_lens[a:b]):
+                if b - 1 == a:
+                    raise ValueError(
+                        f"Qwen3-Omni: an audio clip of {feature_lens[a]} mel frames does not fit "
+                        f"the largest audio encoder bucket ({max(nc.num_encoder_input_buckets)} "
+                        "blocks)"
+                    )
+                runs.append((a, b - 1))
+                a = b - 1
+        runs.append((a, len(feature_lens)))
+        logger.info("Qwen3-Omni: %d audio clips encoded in %d runs", len(feature_lens), len(runs))
+        return runs
 
     @classmethod
     def get_vision_token_merge_factor(cls, hf_config) -> int:
@@ -1011,24 +1131,30 @@ class NeuronQwen3OmniThinkerForCausalLM(
 
     @classmethod
     def get_max_encoder_embed_budget(cls, hf_config, encoder_neuron_config):
-        """Per-step encoder budget (embed tokens): min of the vision and audio budgets.
+        """Per-step encoder budget (embed tokens): the vision tower's (graph or encoder cache).
 
         The scheduler caps the encoder tokens of one step at this value, whatever their
-        modality, so each tower's largest bucket must hold a step of only its own items.
+        modality. A step of audio clips larger than the audio tower's largest bucket is
+        encoded in several runs (``_audio_runs``), so the audio buckets bound only one clip;
+        the platform's request check rejects a longer clip (``config.audio_embed_budget``).
+        Without a vision tower the audio budget bounds the step.
         """
-        budgets = []
         if encoder_neuron_config is not None and encoder_neuron_config.num_encoder_input_buckets:
-            budgets.append(
-                max(encoder_neuron_config.num_encoder_input_buckets)
-                // cls.get_vision_token_merge_factor(hf_config)
+            # A video larger than the largest graph is encoded in frame runs (_embed_vision):
+            # a step then takes up to the encoder cache (encoder_cache_num_blocks, minus the
+            # scratch block).
+            graph = max(encoder_neuron_config.num_encoder_input_buckets) // (
+                cls.get_vision_token_merge_factor(hf_config)
             )
+            cache_blocks = getattr(encoder_neuron_config, "encoder_cache_num_blocks", None) or 0
+            return max(graph, cache_blocks - 1)
         try:
             audio_nc = audio_encoder_neuron_config()
         except Exception:  # noqa: BLE001 - no current vLLM config in this process
             audio_nc = None
         if audio_nc is not None and audio_nc.num_encoder_input_buckets:
-            budgets.append(_audio_embed_budget(hf_config, audio_nc))
-        return min(budgets) if budgets else None
+            return audio_embed_budget(hf_config, audio_nc)
+        return None
 
     @classmethod
     def get_encoder_cache_block_size(cls, hf_config, encoder_neuron_config):

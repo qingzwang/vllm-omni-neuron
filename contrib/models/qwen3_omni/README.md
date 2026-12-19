@@ -134,7 +134,7 @@ Two chips (`trn2.48xlarge`, `qwen3_omni_neuron_split.yaml`), 15 minutes per conc
 
 | Config | What it serves |
 |---|---|
-| `qwen3_omni_neuron_32k.yaml` | One chip, text + speech output, `max_model_len` 32768, up to 4 concurrent requests (chunked talker prefill for long prompts) |
+| `qwen3_omni_neuron_split_32k.yaml` | Two chips, text + speech output, `max_model_len` 32768, FP8 KV for the thinker and the talker, up to 8 concurrent requests of text, audio, image or video (tested up to 120 s, with or without its audio track) |
 | `qwen3_omni_neuron_thinker_32k.yaml` | One chip, text output only (talker disabled), 32768 context, bf16 KV cache, up to 8 concurrent requests |
 | `qwen3_omni_neuron_thinker_32k_fp8kv.yaml` | Same with an FP8 (e4m3) KV cache, up to 16 concurrent requests |
 
@@ -151,6 +151,27 @@ Thinker only (text output) with `qwen3_omni_neuron_thinker_32k_fp8kv.yaml`: one 
 | Video + its audio track | 740 | 447 | 964 / 1817 ms | 33.8 / 36.8 ms |
 | Image | 108 | 509 | 617 / 1037 ms | 30.4 / 31.2 ms |
 | Video + its audio track + text, 6k-10k tokens | 7909 | 290 | 5.62 / 9.87 s | 45.7 / 52.5 ms |
+
+Text + speech output with `qwen3_omni_neuron_split_32k.yaml` (two chips), single request,
+P50:
+
+| Input | Prompt tokens | TTFT | First audio | RTF |
+|---|---|---|---|---|
+| Text, short question | 14 | 48 ms | 117 ms | 0.21 |
+| Audio, 5-30 s | 146 | 81 ms | 142 ms | 0.21 |
+| Image | 108-230 | 84-103 ms | 145-168 ms | 0.21 |
+| Video, 5-30 s 240p | 434 | 163 ms | 244 ms | 0.21 |
+| Same, with its audio track | 562 | 209 ms | 309 ms | 0.21 |
+| Audio, 120 s | 1585 | 210 ms | 314 ms | 0.21 |
+| Text, ~8k tokens | 7726 | 508 ms | 645 ms | 0.22 |
+| Video, 11-57 s ~720p | 3436 | 580 ms | 734 ms | 0.22 |
+| Video, 120 s ~720p | 13117 | 2.37 s | 2.54 s | 0.25 |
+| Same, with its audio track | 14681 | 2.68 s | 2.88 s | 0.28 |
+
+Concurrency 1-8 for every input:
+[benchmarks/omni_32k/REPORT_zh.md](benchmarks/omni_32k/REPORT_zh.md) (Chinese). Prefills run one
+per engine step, so long prompts queue at higher concurrency (120 s video at 8 concurrent:
+first audio P50 4.5 s, P90 10.8 s).
 
 Method, all concurrency levels and the accuracy checks (Chinese):
 [benchmarks/audio_thinker/REPORT_zh.md](benchmarks/audio_thinker/REPORT_zh.md) (audio, FP8 KV
@@ -185,19 +206,18 @@ starting one.
 ### Unit test
 
 ```bash
-VLLM_NEURON_CPU_MODE=1 python -m pytest contrib/models/qwen3_omni/test/unit/ -v
+VLLM_NEURON_CPU_MODE=1 QWEN3_OMNI_MODEL_PATH=/path/to/Qwen3-Omni-30B-A3B-Instruct \
+    python -m pytest contrib/models/qwen3_omni/test/unit/ -v
 ```
 
 ## Known Limitations
 
 - Tested on `trn2.3xlarge` (TP4 / EP4 over 4 logical NeuronCores, LNC=2) and on two chips of a
   `trn2.48xlarge`.
-- Image and video input are tested with text output only (the thinker-only config). Speech
-  output for image / video prompts is not supported yet: the talker uses 1D positions, and those
-  prompts need its 3D M-RoPE positions.
 - At most 4 concurrent requests on one chip (`max_num_seqs: 4`; the talker batches up to 4
-  sessions), 16 on two chips.
-- Audio input is limited to about 96 s per request (1404 encoder tokens); longer inputs are
+  sessions), 16 on two chips, 8 with the two-chip 32k config.
+- Audio input is limited to about 96 s per request (1404 encoder tokens) with the 4k configs and
+  about 144 s with `qwen3_omni_neuron_split_32k.yaml` (20 encoder blocks); longer inputs are
   rejected with HTTP 400.
 - The prefix cache is off (`enable_prefix_caching: false`): the talker reads the thinker's
   hidden states captured during prefill.

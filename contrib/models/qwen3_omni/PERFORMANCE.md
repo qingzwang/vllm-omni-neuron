@@ -171,6 +171,21 @@ Observations:
   and talker `batch_buckets` are 1 / 4 / 8 / 16): 5 sessions run in the 8-row graphs, and 9 in
   the 16-row ones.
 
+### Check after the multimodal / 32k changes
+
+The tables above were measured at commit 659676f. These figures come from the current code
+with the same config, the same conversations and the same per-level offsets, at 5 minutes per
+level, on one deployment. All requests succeeded. P50 values:
+
+| Concurrency | TTFT | TPOT | First audio (above / now) | RTF |
+|---|---|---|---|---|
+| 1 | 138 ms | 16 ms | 216 / 201 ms | 0.22 |
+| 4 | 145 ms | 21 ms | 303 / 291 ms | 0.33 |
+| 8 | 145 ms | 23 ms | 343 / 338 ms | 0.46 |
+
+Image and video input, and the 32k context on two chips, are covered by
+[benchmarks/omni_32k/REPORT_zh.md](benchmarks/omni_32k/REPORT_zh.md).
+
 ## One chip (`trn2.3xlarge`, `configs/qwen3_omni_neuron.yaml`), concurrency 1-4
 
 The thinker, talker, code predictor and code2wav share the same 4 logical cores. Each level ran

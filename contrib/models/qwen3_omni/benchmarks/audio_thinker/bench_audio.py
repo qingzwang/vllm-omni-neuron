@@ -1,9 +1,13 @@
-"""Closed-loop concurrency benchmark: one audio, video or image input per request, text output.
+"""Closed-loop concurrency benchmark: one audio, video or image input per request, text output
+(SPEECH=1: text + streamed speech).
 usage: URL=... DATA=DIR python bench_audio.py OUT_DIR C:N [C:N ...]  (C concurrent clients, N measured requests)
 DIR holds manifest.jsonl. Each entry has one of "wav" (16 kHz mono WAV, sent as base64 input_audio;
 extract_audio.py), "video" (MP4 as a base64 data URL; ../video_thinker/prepare_videos.py) or "image",
-and optionally "text" (put before the instruction; make_text_padded.py). Env: MODEL, PROMPT,
-MAX_TOKENS (600), IGNORE_EOS (1), AUDIO_IN_VIDEO (0; 1 sends mm_processor_kwargs use_audio_in_video).
+and optionally "text" (put before the instruction; make_text_padded.py; an entry with only
+"text" sends a text-only request). Env: MODEL, PROMPT,
+MAX_TOKENS (600), IGNORE_EOS (1), AUDIO_IN_VIDEO (0; 1 sends mm_processor_kwargs use_audio_in_video),
+SPEECH (0; 1 asks for "modalities": ["text", "audio"], voice Ethan, and adds TTFA (first audio
+chunk), reply audio seconds, RTF = E2E / audio seconds and audio seconds generated per second).
 Each level: 2*C warm-up requests (not counted), then N requests drawn in a fixed shuffled order
 from manifest.jsonl. Per request: TTFT (first content chunk), TPOT = (t_last - t_first) / (out - 1),
 E2E; prompt / completion tokens from the server's usage. Throughput = tokens / wall time of the
@@ -31,6 +35,7 @@ b64 = {}
 
 
 AUDIO_IN_VIDEO = os.environ.get("AUDIO_IN_VIDEO", "0") == "1"
+SPEECH = os.environ.get("SPEECH", "0") == "1"
 
 
 def _b64(path):
@@ -55,7 +60,9 @@ def media(c):
     if c.get("image"):
         url = f"data:image/jpeg;base64,{_b64(os.path.join(D, c['image']))}"
         return {"type": "image_url", "image_url": {"url": url}}
-    raise ValueError(f"manifest entry has no wav, video or image: {c}")
+    if c.get("text"):
+        return None
+    raise ValueError(f"manifest entry has no wav, video, image or text: {c}")
 
 
 def one(c):
@@ -65,29 +72,36 @@ def one(c):
         "temperature": 0.0,
         "stream": True,
         "stream_options": {"include_usage": True},
-        "modalities": ["text"],
+        "modalities": ["text", "audio"] if SPEECH else ["text"],
         "messages": [
             {
                 "role": "user",
                 "content": [
-                    media(c),
-                    {
-                        "type": "text",
-                        "text": c["text"] + "\n\n" + PROMPT if c.get("text") else PROMPT,
-                    },
+                    m
+                    for m in (
+                        media(c),
+                        {
+                            "type": "text",
+                            "text": c["text"] + "\n\n" + PROMPT if c.get("text") else PROMPT,
+                        },
+                    )
+                    if m is not None
                 ],
             }
         ],
     }
     if IGNORE_EOS:
         body["ignore_eos"] = True
+    if SPEECH:
+        body["audio"] = {"format": "pcm", "voice": "Ethan"}
     if AUDIO_IN_VIDEO and c.get("video") and not c.get("wav"):
         body["mm_processor_kwargs"] = {"use_audio_in_video": True}
     req = urllib.request.Request(
         URL, json.dumps(body).encode(), {"Content-Type": "application/json"}
     )
     t0 = time.time()
-    t_first = t_last = None
+    t_first = t_last = t_audio = None
+    pcm_bytes = 0
     usage = None
     nchunk = 0
     err = None
@@ -103,7 +117,10 @@ def one(c):
                     usage = d["usage"]
                 for ch in d.get("choices", []):
                     s = (ch.get("delta") or {}).get("content")
-                    if s:
+                    if s and d.get("modality") == "audio":  # base64 PCM16, 24 kHz
+                        t_audio = t_audio or time.time()
+                        pcm_bytes += len(base64.b64decode(s))
+                    elif s:
                         now = time.time()
                         t_first = t_first or now
                         t_last = now
@@ -113,8 +130,12 @@ def one(c):
         err = repr(e)
     t1 = time.time()
     out = (usage or {}).get("completion_tokens") or nchunk
+    audio_s = pcm_bytes / 2 / 24000
     return {
-        "wav": c.get("wav") or c.get("video") or c.get("image"),
+        "ttfa": None if t_audio is None else t_audio - t0,
+        "audio_s": audio_s,
+        "rtf": (t1 - t0) / audio_s if audio_s else None,
+        "wav": c.get("wav") or c.get("video") or c.get("image") or "text",
         "seconds": c.get("seconds", 0.0),
         "t0": t0,
         "t1": t1,
@@ -197,6 +218,14 @@ for spec in sys.argv[2:]:
         "tpot_ms": stats([1e3 * r["tpot"] for r in ok if r["tpot"]]),
         "e2e_s": stats([r["e2e"] for r in ok]),
     }
+    if SPEECH:
+        s.update(
+            ttfa_ms=stats([1e3 * r["ttfa"] for r in ok if r["ttfa"] is not None]),
+            reply_audio_s=stats([r["audio_s"] for r in ok]),
+            rtf=stats([r["rtf"] for r in ok if r["rtf"]]),
+            audio_s_per_s=sum(r["audio_s"] for r in ok) / wall,
+            no_audio=sum(1 for r in ok if not r["audio_s"]),
+        )
     with open(f"{out_dir}/c{C}.jsonl", "w") as f:
         for r in res:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -206,6 +235,13 @@ for spec in sys.argv[2:]:
         f"SUMMARY C={C} n={len(ok)}/{N} err={s['errors']} wall {wall:.1f}s | out {s['output_tok_s']:.1f} tok/s "
         f"in {s['input_tok_s']:.1f} tok/s {s['req_s']:.2f} req/s | TTFT p50 {s['ttft_ms']['p50']:.0f} p90 {s['ttft_ms']['p90']:.0f} ms "
         f"| TPOT p50 {s['tpot_ms']['p50']:.1f} p90 {s['tpot_ms']['p90']:.1f} ms | prompt {s['prompt_tokens'].get('mean', 0):.0f} "
-        f"out {s['completion_tokens']['mean']:.0f} tok",
+        f"out {s['completion_tokens']['mean']:.0f} tok"
+        + (
+            f" | TTFA p50 {s['ttfa_ms'].get('p50', 0):.0f} p90 {s['ttfa_ms'].get('p90', 0):.0f} ms | RTF p50 "
+            f"{s['rtf'].get('p50', 0):.3f} | audio {s['reply_audio_s'].get('mean', 0):.1f} s/req, "
+            f"{s['audio_s_per_s']:.1f} audio s/s, no audio {s['no_audio']}"
+            if SPEECH
+            else ""
+        ),
         flush=True,
     )

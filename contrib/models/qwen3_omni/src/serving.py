@@ -101,6 +101,23 @@ def _base_worker():
     return NeuronWorker
 
 
+def _log_hbm(when: str) -> None:
+    """Log this logical core's HBM use (sizes the talker pool next to the thinker)."""
+    try:
+        used, free = torch.classes.neuron.Runtime().get_vnc_memory_stats()
+    except Exception:  # noqa: BLE001 - CPU / no runtime
+        return
+    logger.info("Qwen3-Omni HBM %s: %.2f GiB used, %.2f GiB free", when, used / 2**30, free / 2**30)
+
+
+def _mm_grids(new_req):
+    """Image / video grids of a newly scheduled request for the talker's 3D M-RoPE (read
+    now: the runner drops the multimodal item data once the encoder outputs are cached)."""
+    from qwen3_omni_neuron.speech import mm_grids_from_features
+
+    return mm_grids_from_features(getattr(new_req, "mm_features", None))
+
+
 class Qwen3OmniSpeechWorker(_base_worker()):
     """NeuronWorker that advances the speech sessions every engine step."""
 
@@ -123,10 +140,14 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                     kw["ctx_buckets"] = tuple(int(c) for c in cfg["ctx_buckets"])
                 if "batch_buckets" in cfg:
                     kw["batch_buckets"] = tuple(int(b) for b in cfg["batch_buckets"])
+                if "talker_kv_fp8" in cfg:  # talker KV pool dtype (default e4m3)
+                    kw["kv_fp8"] = bool(cfg["talker_kv_fp8"])
+                _log_hbm("before the speech runtime")
                 rt = Qwen3OmniSpeechRuntime(self.model_config.model, self.device, **kw)
                 self._qwen3_omni_speech = rt
             if rt.aux_buf is None:
                 rt.aux_buf = _thinker_capture_buffer(self)
+                _log_hbm("after the speech runtime and the capture buffer")
             st = SpeechStreamer(rt, int(getattr(rt.cfg, "im_end_token_id", 151645)))
             st.cfg = cfg
             st.pending = {}  # req_id -> (prompt_ids, speaker, max_frames) until the first token
@@ -267,6 +288,9 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                 r = RemoteSpeechClient(self._speech_remote_addr(), self.device)
                 r.cfg = _speech_cfg(self.vllm_config)
                 r.pending, r.sessions, r.buf, r.t_add = {}, set(), None, {}
+                # incremental talker prefill: rid -> prompt positions already sent (begun
+                # sessions) and the positions the thinker has run after this step
+                r.sent, r.upto = {}, {}
                 tc = self.model_config.hf_config.thinker_config
                 r.mm_ids = {tc.audio_token_id, tc.image_token_id, tc.video_token_id}
             self._q3o_remote = r
@@ -280,25 +304,65 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                 sp = q.sampling_params
                 xa = (getattr(sp, "extra_args", None) or {}) if sp else {}
                 if xa.get("speech", True):
-                    r.pending[q.req_id] = (
+                    r.pending[q.req_id] = entry = (
                         list(q.prompt_token_ids or []),
                         str(xa.get("speaker", cfg.get("default_speaker", "ethan"))),
                         int(xa.get("max_audio_frames", cfg.get("max_audio_frames", 4096))),
                         dataclasses.asdict(_sampling_for(q.req_id, sp, xa, cfg)),
+                        _mm_grids(q),
                     )
+                    # the talker prefill follows the thinker's prefill chunks
+                    prompt, spk, mf, smp, grids = entry
+                    r.begin(q.req_id, prompt, spk, mf, smp, grids)
+                    r.sent[q.req_id] = 0
+            self._track_prefill(r, scheduler_output)
             for rid in scheduler_output.finished_req_ids:
                 r.pending.pop(rid, None)
                 if rid in r.sessions:
                     r.finish(rid)
+                elif r.sent.pop(rid, None) is not None:  # finished before its first token
+                    r.drop(rid)
+                r.upto.pop(rid, None)
             for rid in getattr(scheduler_output, "speech_abort_ids", ()) or ():
                 r.pending.pop(rid, None)
                 if rid in r.sessions:
                     r.sessions.discard(rid)
                     r.drop(rid)
+                elif r.sent.pop(rid, None) is not None:
+                    r.drop(rid)
+                r.upto.pop(rid, None)
         out = super().execute_model(scheduler_output)
         if out is None:
             return None
         return self._remote_step(out)
+
+    @staticmethod
+    def _track_prefill(r, so) -> None:
+        """Prompt positions each begun request has run once this step is done."""
+        n = so.num_scheduled_tokens
+        for q in so.scheduled_new_reqs:
+            if q.req_id in r.sent:
+                r.upto[q.req_id] = int(q.num_computed_tokens) + int(n.get(q.req_id, 0))
+        c = so.scheduled_cached_reqs
+        for rid, done in zip(
+            getattr(c, "req_ids", ()) or (), getattr(c, "num_computed_tokens", ())
+        ):
+            if rid in r.sent:
+                upto = int(done) + int(n.get(rid, 0))
+                if upto < r.sent[rid]:  # preempted and recomputed: start the session again
+                    r.drop(rid)
+                    del r.sent[rid]
+                    r.upto.pop(rid, None)
+                    continue
+                r.upto[rid] = upto
+
+    def _send_rows(self, r, rid, prompt, upto):
+        """Multimodal positions in [sent, upto) and their capture rows; marks them sent."""
+        lo = r.sent[rid]
+        mm_pos = [p for p in range(lo, min(upto, len(prompt))) if prompt[p] in r.mm_ids]
+        rows = r.gather_rows(r.buf, self._capture_rows(rid)(mm_pos)) if mm_pos else None
+        r.sent[rid] = max(lo, upto)
+        return mm_pos, rows
 
     def _remote_step(self, out):
         r = self._remote()
@@ -311,14 +375,25 @@ class Qwen3OmniSpeechWorker(_base_worker()):
         for i, rid in enumerate(req_ids):
             toks = [int(t) for t in sampled[i]] if i < len(sampled) else []
             if not toks:
+                if rid in r.pending and rid in r.sent and rid in r.upto:  # a prefill chunk ran
+                    prompt = r.pending[rid][0]
+                    if r.upto[rid] > r.sent[rid]:
+                        mm_pos, rows = self._send_rows(r, rid, prompt, r.upto[rid])
+                        r.part(rid, r.sent[rid], mm_pos, rows)
                 continue
             if rid in r.sessions:
                 r.tokens(rid, toks)
             elif rid in r.pending:
-                prompt, spk, mf, smp = r.pending.pop(rid)
-                mm_pos = [p for p, t in enumerate(prompt) if t in r.mm_ids]
-                rows = r.gather_rows(r.buf, self._capture_rows(rid)(mm_pos)) if mm_pos else None
-                r.add(rid, prompt, toks[0], spk, mf, smp, mm_pos, rows)
+                prompt, spk, mf, smp, grids = r.pending.pop(rid)
+                if rid in r.sent:
+                    mm_pos, rows = self._send_rows(r, rid, prompt, len(prompt))
+                    r.final(rid, toks[0], mm_pos, rows)
+                    del r.sent[rid]
+                    r.upto.pop(rid, None)
+                else:
+                    mm_pos = [p for p, t in enumerate(prompt) if t in r.mm_ids]
+                    rows = r.gather_rows(r.buf, self._capture_rows(rid)(mm_pos)) if mm_pos else None
+                    r.add(rid, prompt, toks[0], spk, mf, smp, mm_pos, rows, grids)
                 r.t_add[rid] = time.time()
                 if len(toks) > 1:
                     r.tokens(rid, toks[1:])
@@ -409,6 +484,7 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                     str(xa.get("speaker", cfg.get("default_speaker", "ethan"))),
                     int(xa.get("max_audio_frames", cfg.get("max_audio_frames", 4096))),
                     _sampling_for(r.req_id, r.sampling_params, xa, cfg),
+                    _mm_grids(r),
                 )
         for rid in scheduler_output.finished_req_ids:
             st.pending.pop(rid, None)
@@ -517,7 +593,7 @@ class Qwen3OmniSpeechWorker(_base_worker()):
             if s is not None:
                 s.output_ids.extend(int(t) for t in toks)
             elif rid in st.pending:
-                prompt, spk, mf, smp = st.pending.pop(rid)
+                prompt, spk, mf, smp, grids = st.pending.pop(rid)
                 s = st.add(
                     rid,
                     prompt,
@@ -526,6 +602,7 @@ class Qwen3OmniSpeechWorker(_base_worker()):
                     max_frames=mf,
                     sampling=smp,
                     capture_rows=self._capture_rows(rid),
+                    mm_grids=grids,
                 )
                 s.output_ids.extend(int(t) for t in toks[1:])
         # 2) run talker frames. While any thinker is still decoding, only top up sessions whose
@@ -588,7 +665,11 @@ class Qwen3OmniSpeechScheduler(_base_scheduler()):
     """Keeps speech requests alive after the thinker finishes, until the talker is done."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+        from qwen3_omni_neuron.config import pinned_vllm_config
+
+        # the base constructor caps the encoder tokens of a step (audio + vision budgets)
+        with pinned_vllm_config(kwargs.get("vllm_config", args[0] if args else None)):
+            super().__init__(*args, **kwargs)
         self._speech_enabled = bool(_speech_cfg(self.vllm_config).get("enable", False))
         self._speech_reqs: set[str] = set()  # thinker running, speech on
         # req_id -> [client_index, finish_reason, stop_reason]

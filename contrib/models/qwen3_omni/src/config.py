@@ -10,6 +10,8 @@ fields.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from dataclasses import dataclass, field
 
 import torch
@@ -20,6 +22,8 @@ from vllm_neuron.model.qwen3_vl.config import (
     Qwen3VLVisionConfig,
     _from_hf_sub_config,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -127,14 +131,160 @@ class Qwen3OmniThinkerConfig:
         )
 
 
+_PINNED_VLLM_CONFIGS: list = []
+
+
+@contextlib.contextmanager
+def pinned_vllm_config(vllm_config):
+    """Make ``audio_encoder_neuron_config()`` read ``vllm_config`` inside the block.
+
+    The encoder budget (``get_max_encoder_embed_budget``) is computed where vLLM has no
+    current config: the Neuron platform's ``check_and_update_config`` (request validation)
+    and the scheduler's constructor (per-step encoder cap). Without it the audio budget
+    would be dropped and only the vision buckets would bound a step.
+    """
+    _PINNED_VLLM_CONFIGS.append(vllm_config)
+    try:
+        yield
+    finally:
+        _PINNED_VLLM_CONFIGS.pop()
+
+
+def pin_config_for_platform_checks() -> None:
+    """Patch the Neuron platform for Qwen3-Omni's second (audio) encoder.
+
+    ``check_and_update_config`` runs under ``pinned_vllm_config`` and records the longest
+    audio clip the audio tower takes (``audio_embed_budget``); ``validate_request`` rejects
+    a longer clip with a 400. The generic per-item check uses the step budget, which is
+    the vision tower's.
+    """
+    try:
+        from vllm_neuron.vllm.platform import NeuronPlatform
+    except ImportError:
+        return
+    orig = NeuronPlatform.check_and_update_config
+    if getattr(orig, "_q3o_pinned", False):
+        return
+    orig_check = orig.__func__
+    orig_validate = NeuronPlatform.validate_request.__func__
+
+    def check_and_update_config(cls, vllm_config):
+        with pinned_vllm_config(vllm_config):
+            out = orig_check(cls, vllm_config)
+        cls._q3o_encoder_cache_size = getattr(
+            getattr(vllm_config, "scheduler_config", None), "encoder_cache_size", None
+        )
+        cls._q3o_audio_item_limit = None
+        try:
+            nc = audio_encoder_neuron_config(vllm_config)
+            if nc is not None and nc.num_encoder_input_buckets:
+                hf = vllm_config.model_config.hf_config
+                cls._q3o_audio_item_limit = audio_embed_budget(hf, nc)
+        except Exception as e:  # noqa: BLE001 - not a Qwen3-Omni config
+            logger.debug("Qwen3-Omni audio clip limit not set: %s", e)
+        return out
+
+    def validate_request(cls, processed_inputs, params):
+        placeholders = processed_inputs.get("mm_placeholders") or {}
+        _check_overlapping_items(placeholders, getattr(cls, "_q3o_encoder_cache_size", None))
+        limit = getattr(cls, "_q3o_audio_item_limit", None)
+        for mm_pos in (placeholders.get("audio") or ()) if limit else ():
+            n = mm_pos.get_num_embeds()
+            if n > limit:
+                raise ValueError(
+                    f"One audio item in this request produces {n} embedding tokens. This value "
+                    f"is more than the maximum that the compiled audio encoder supports "
+                    f"({limit}). Send a shorter audio clip, or add a larger bucket to "
+                    "num_encoder_input_buckets in audio_encoder_neuron_config."
+                )
+        return orig_validate(cls, processed_inputs, params)
+
+    orig_fit = NeuronPlatform._validate_vision_bucket_fit.__func__
+
+    def _validate_vision_bucket_fit(cls, vision_items):
+        # A video is encoded in frame runs when it exceeds the largest vision graph
+        # (thinker._embed_vision), so only its largest frame must fit one graph.
+        items = [
+            (off, m, [max(frames)] if m == "video" and frames else frames)
+            for off, m, frames in vision_items
+        ]
+        return orig_fit(cls, items)
+
+    check_and_update_config._q3o_pinned = True
+    NeuronPlatform.check_and_update_config = classmethod(check_and_update_config)
+    NeuronPlatform.validate_request = classmethod(validate_request)
+    NeuronPlatform._validate_vision_bucket_fit = classmethod(_validate_vision_bucket_fit)
+
+
+def _check_overlapping_items(placeholders, cache_size) -> None:
+    """Reject a request whose overlapping multimodal items exceed the encoder cache.
+
+    With ``use_audio_in_video`` the audio and video placeholders interleave (2 s chunks),
+    so both items must sit in the encoder cache for any prefill chunk to start. The
+    scheduler cannot place a request whose overlapping items need more than the cache
+    holds; it waits forever. Items that do not overlap are encoded one after another.
+    """
+    if not cache_size:
+        return
+    items = sorted(
+        (p.offset, p.offset + p.length, p.get_num_embeds(), modality)
+        for modality, ps in placeholders.items()
+        for p in ps or ()
+    )
+    end, total, group = -1, 0, []
+    for start, stop, n, modality in items + [(float("inf"), 0, 0, None)]:
+        if start >= end:
+            if len(group) > 1 and total > cache_size:
+                raise ValueError(
+                    f"The overlapping {' and '.join(group)} items of this request need "
+                    f"{total} encoder cache tokens, but the encoder cache holds "
+                    f"{cache_size}. Send a shorter video, turn off use_audio_in_video, or "
+                    "raise encoder_cache_num_blocks in encoder_neuron_config."
+                )
+            end, total, group = stop, 0, []
+        end = max(end, stop)
+        total += n
+        group.append(modality)
+
+
+def audio_embed_budget(hf_config, audio_nc) -> int:
+    """Audio tokens one audio encoder run may carry: (largest bucket - reserve) blocks.
+
+    The encoder packs each clip into its own blocks (a segment never crosses a block), so
+    every clip can waste up to one block. Reserving one block per clip that can share a
+    run keeps any admitted mix inside the largest bucket. It is also the longest clip a
+    request may carry (``pin_config_for_platform_checks``).
+    """
+    from vllm_neuron.model.qwen3_asr.utils.audio_preprocessing import (
+        get_max_real_tokens_per_block,
+    )
+
+    per_block = get_max_real_tokens_per_block(hf_config, audio_nc.encoder_attention_block_size)
+    reserve = 4
+    max_blocks = max(audio_nc.num_encoder_input_buckets)
+    if max_blocks <= reserve:
+        logger.warning(
+            "Qwen3-Omni: largest audio encoder bucket (%d blocks) <= %d clips per run; "
+            "long clips can overflow it. Add a bucket of >= %d blocks.",
+            max_blocks,
+            reserve,
+            2 * reserve,
+        )
+        return max_blocks * per_block
+    return (max_blocks - reserve) * per_block
+
+
 def audio_encoder_neuron_config(vllm_config=None) -> EncoderNeuronConfig | None:
     """The audio tower's EncoderNeuronConfig, from ``additional_config.audio_encoder_neuron_config``.
 
     The vLLM Neuron runner drives one encoder through ``encoder_neuron_config``; for
     Qwen3-Omni that is the vision tower (its buckets count pre-merge patches). The audio
     tower has its own buckets (attention blocks) and its own TP/DP, so it gets its own
-    config; ``serving.Qwen3OmniSpeechWorker`` compiles and warms it.
+    config; ``serving.Qwen3OmniSpeechWorker`` compiles and warms it. Without an argument:
+    the pinned config (``pinned_vllm_config``), else vLLM's current one.
     """
+    if vllm_config is None and _PINNED_VLLM_CONFIGS:
+        vllm_config = _PINNED_VLLM_CONFIGS[-1]
     if vllm_config is None:
         from vllm.config import get_current_vllm_config
 

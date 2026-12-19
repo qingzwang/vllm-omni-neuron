@@ -50,6 +50,10 @@ def _np_bf16(t: torch.Tensor) -> bytes:
     return t.contiguous().view(torch.int16).numpy().tobytes()
 
 
+def _rows_bytes(rows) -> bytes:
+    return _np_bf16(rows) if rows is not None and rows.shape[0] else b""
+
+
 def _from_bf16(b: bytes, n: int, h: int) -> torch.Tensor:
     return torch.from_numpy(np.frombuffer(b, np.int16).copy()).view(torch.bfloat16).view(n, h)
 
@@ -114,7 +118,9 @@ class RemoteSpeechClient:
         return torch.cat(outs) if outs else torch.zeros(0, buf.shape[1], dtype=buf.dtype)
 
     # -- messages
-    def add(self, rid, prompt_ids, first_token, speaker, max_frames, sampling: dict, mm_pos, rows):
+    def add(
+        self, rid, prompt_ids, first_token, speaker, max_frames, sampling: dict, mm_pos, rows, grids
+    ):
         self.out.append(
             (
                 "add",
@@ -125,9 +131,21 @@ class RemoteSpeechClient:
                 int(max_frames),
                 sampling,
                 list(mm_pos),
-                _np_bf16(rows) if rows is not None and rows.shape[0] else b"",
+                _rows_bytes(rows),
+                grids,
             )
         )
+
+    def begin(self, rid, prompt_ids, speaker, max_frames, sampling: dict, grids) -> None:
+        """Open a session when the request's prefill starts (talker prefill follows it)."""
+        self.out.append(("begin", rid, list(prompt_ids), speaker, int(max_frames), sampling, grids))
+
+    def part(self, rid, upto, mm_pos, rows) -> None:
+        """The thinker ran prompt positions [0, upto); rows: their new multimodal rows."""
+        self.out.append(("part", rid, int(upto), list(mm_pos), _rows_bytes(rows)))
+
+    def final(self, rid, first_token, mm_pos, rows) -> None:
+        self.out.append(("final", rid, int(first_token), list(mm_pos), _rows_bytes(rows)))
 
     def tokens(self, rid, toks) -> None:
         self.out.append(("tok", rid, [int(t) for t in toks]))
@@ -249,7 +267,13 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
         kw["ctx_buckets"] = tuple(int(c) for c in cfg["ctx_buckets"])
     if "batch_buckets" in cfg:
         kw["batch_buckets"] = tuple(int(b) for b in cfg["batch_buckets"])
+    if "talker_kv_fp8" in cfg:  # talker KV pool dtype (default e4m3)
+        kw["kv_fp8"] = bool(cfg["talker_kv_fp8"])
+    from qwen3_omni_neuron.serving import _log_hbm
+
+    _log_hbm("before the speech runtime")
     rt = Runtime(args.model, w.device, **kw)
+    _log_hbm("after the speech runtime")
     H_thinker = rt.cfg.thinker_config.text_config.hidden_size
     stage = torch.zeros(STAGE_ROWS + 1, H_thinker, dtype=torch.bfloat16)
     rt.aux_buf = stage.to(w.device)
@@ -280,6 +304,7 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
     st.drop("__warmup__")
     dist.all_reduce(torch.zeros(1), group=cpu)
     logger.info("speech server rank %d warm in %.1fs", rt.rank, time.time() - t0)
+    _log_hbm("after the speech warmup")
 
     acc = conn = None
     if rank0:
@@ -314,15 +339,30 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
     rt._text_projection = _timed(rt._text_projection, "tproj")
     _tp = rt.talker_prefill
 
-    def _prefill_timed(rows_in, blocks, row):
+    def _prefill_timed(rows_in, blocks, row, pos3=None):
         t = time.time()
-        _tp(rows_in, blocks, row)
+        _tp(rows_in, blocks, row, pos3)
         if rank0:
             logger.debug(
                 "talker prefill %d rows: %.0f ms", rows_in.shape[0], 1000 * (time.time() - t)
             )
 
     rt.talker_prefill = _prefill_timed
+
+    def _stage(mm_pos, rows_b):
+        """Stage a message's multimodal rows -> prompt positions -> staging rows (or None)."""
+        if not mm_pos:
+            return None
+        n = len(mm_pos)
+        assert n <= STAGE_ROWS, f"{n} multimodal rows > {STAGE_ROWS}"
+        # Copy only the rows this message uses into the device buffer: the whole buffer is
+        # STAGE_ROWS rows (134 MB at 32k), ~10 ms per host->device copy on every rank.
+        # Rounding n up to a power of two keeps the number of copy shapes small.
+        nb = min(STAGE_ROWS, max(256, 1 << (n - 1).bit_length()))
+        stage[:n] = _from_bf16(rows_b, n, H_thinker)
+        rt.aux_buf[:nb].copy_(stage[:nb].to(w.device))  # only rows < n are read; the last stays 0
+        idx = {p: i for i, p in enumerate(mm_pos)}
+        return lambda pos: [idx[p] for p in pos]
 
     while True:
         # 1) rank 0 collects the thinker's messages; every rank applies the same list
@@ -357,16 +397,8 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
                 for rid in list(st.sessions):
                     st.drop(rid)
             elif kind == "add":
-                _, rid, prompt_ids, first, speaker, max_frames, smp, mm_pos, rows_b = m
-                cap = None
-                if mm_pos:
-                    n = len(mm_pos)
-                    assert n <= STAGE_ROWS, f"{n} multimodal rows > {STAGE_ROWS}"
-                    stage.zero_()
-                    stage[:n] = _from_bf16(rows_b, n, H_thinker)
-                    rt.aux_buf = stage.to(w.device)
-                    idx = {p: i for i, p in enumerate(mm_pos)}
-                    cap = lambda pos, idx=idx: [idx[p] for p in pos]  # noqa: E731
+                _, rid, prompt_ids, first, speaker, max_frames, smp, mm_pos, rows_b, grids = m
+                cap = _stage(mm_pos, rows_b)
                 try:
                     st.add(
                         rid,
@@ -376,9 +408,40 @@ def _serve(args, w, tp, Runtime, Sampling, Streamer) -> None:
                         max_frames=max_frames,
                         sampling=Sampling(**smp),
                         capture_rows=cap,
+                        mm_grids=grids,
                     )
                 except Exception:  # noqa: BLE001 - one bad request must not stop the server
                     logger.exception("speech session %s failed to start", rid)
+                    if rank0 and conn is not None:
+                        conn.send([("done", rid)])
+            elif kind == "begin":
+                _, rid, prompt_ids, speaker, max_frames, smp, grids = m
+                try:
+                    st.begin(
+                        rid,
+                        prompt_ids,
+                        speaker=speaker,
+                        max_frames=max_frames,
+                        sampling=Sampling(**smp),
+                        mm_grids=grids,
+                    )
+                except Exception:  # noqa: BLE001 - one bad request must not stop the server
+                    logger.exception("speech session %s failed to start", rid)
+                    st.drop(rid)
+                    if rank0 and conn is not None:
+                        conn.send([("done", rid)])
+            elif kind in ("part", "final"):
+                _, rid, arg, mm_pos, rows_b = m
+                cap = _stage(mm_pos, rows_b)
+                mm = (lambda pos, cap=cap: rt._mm_projection(cap(pos))) if cap else None
+                try:
+                    if kind == "part":
+                        st.part(rid, arg, mm)
+                    else:
+                        st.final(rid, arg, mm)
+                except Exception:  # noqa: BLE001
+                    logger.exception("speech session %s failed in its prefill", rid)
+                    st.drop(rid)
                     if rank0 and conn is not None:
                         conn.send([("done", rid)])
             elif kind == "tok":

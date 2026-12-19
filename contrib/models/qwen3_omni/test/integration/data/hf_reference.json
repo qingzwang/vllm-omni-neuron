@@ -4,7 +4,9 @@
   {
    "prompt": "Give me a short introduction to large language models.",
    "greedy_text": "Large language models (LLMs) are advanced artificial intelligence systems trained on vast amounts of text data to understand and generate human-like language. Built on deep learning architectures",
-   "num_tokens": 32
+   "num_tokens": 32,
+   "near_tie_after": "Large language models (LLMs) are advanced artificial intelligence systems trained on vast amounts of text data to understand and generate human-like language. Built",
+   "near_tie_note": "HF's next token: ' on' -0.636 vs ' using' -0.761 log-prob (0.125 apart); either is a correct greedy pick under bf16 rounding"
   },
   {
    "prompt": "What is the capital of France? Answer in one sentence.",
